@@ -13,6 +13,7 @@ from dvrk_tissue_recovery.assets import ASSET_DIR
 
 COMMIT = "85543781b1420c6e2618087c6cec9ac50ae75e49"
 BASE = f"https://raw.githubusercontent.com/jhu-dvrk/dvrk_model/{COMMIT}"
+LFS_BASE = f"https://media.githubusercontent.com/media/jhu-dvrk/dvrk_model/{COMMIT}"
 HOUSING_STL = "cc7858e52ed73e19c4bd3db5fa525946f96181c7eeebb2fa424e43e5394ed675"
 
 
@@ -41,7 +42,10 @@ def main():
         if args.source:
             data = (args.source / src).read_bytes()
         else:
-            with urlopen(f"{BASE}/{src}", timeout=60) as response:
+            # The pinned tree tracks STL and OBJ through Git LFS. The raw
+            # endpoint serves pointer files for them instead of mesh bytes.
+            base = LFS_BASE if Path(src).suffix in (".stl", ".obj") else BASE
+            with urlopen(f"{base}/{src}", timeout=60) as response:
                 data = response.read()
         verify(data, expected, src)
         if convert:
