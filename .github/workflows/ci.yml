@@ -1,0 +1,40 @@
+name: CPU tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    env:
+      MUJOCO_GL: osmesa
+      MPLBACKEND: Agg
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install headless rendering and H.264 tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libosmesa6 libegl1 libgl1-mesa-dri ffmpeg fonts-dejavu-core
+      - name: Install project and test dependencies
+        run: python -m pip install -e ".[dev]" "mujoco==4.2.0"
+      - name: Check offscreen context and fall back to EGL
+        run: |
+          probe='import mujoco as mj; ctx = mj.GLContext(32, 32); ctx.make_current(); ctx.free()'
+          if ! python -c "$probe"; then
+            MUJOCO_GL=egl python -c "$probe"
+            echo "MUJOCO_GL=egl" >> "$GITHUB_ENV"
+          fi
+      - name: Run all simulator, CRTK, import firewall, perception, QP and benchmark tests
+        run: python -m pytest
