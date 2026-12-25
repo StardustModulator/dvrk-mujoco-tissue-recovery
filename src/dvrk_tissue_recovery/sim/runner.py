@@ -8,8 +8,9 @@ import numpy as np
 
 from ..contracts import CRTKObservation, FaultSpec, VisualEdgeObservation
 from ..crtk import CRTKArm
+from ..perception.rgb_tracker import RGBEdgeTracker, perturb_rgb
 from .disturbance import TransmissionDisturbance
-from .evaluator import GroundTruthEvaluator
+from .evaluator import GroundTruthEvaluator, pad_forces
 from .faults import FaultInjector
 from .kinematics import ARM, DRIVEN, JAW_1, JAW_2, MOUNT, Kinematics, tool_pose
 from .scene import CLOSE, OPEN, START, build
@@ -37,6 +38,9 @@ class DVRKTissueEnv:
         if self._steps < 1 or not np.isclose(control_dt, self.dt, atol=1e-12, rtol=0):
             raise ValueError("control_dt must be a positive multiple of the physics step")
         self.oracle = oracle
+        if oracle:
+            self._pads = [m.geom(f"arm/pad_{i}").id for i in (1, 2)]
+            self._wrench = np.empty(6)
         self.faults = FaultInjector(m, fault_spec)
         self.disturbance = TransmissionDisturbance(m)
         self._kinematics = Kinematics(m, d)
@@ -46,7 +50,18 @@ class DVRKTissueEnv:
                            jaw_limits=tuple(m.jnt_range[JAW_1]))
         self._gain = m.actuator_gainprm.copy()
         self._bias = m.actuator_biasprm.copy()
-        self._renderer = None
+        self._renderer = self._sensor_renderer = None
+        self._options = mj.MjvOption()
+        self._options.geomgroup[3] = 0
+        self._options.sitegroup[:] = 0
+        # Freeze the physical sensor's calibration. Demo close-ups may aim the
+        # presentation camera elsewhere after construction.
+        cam = m.camera("endoscope").id
+        mj.mj_forward(m, d)
+        self._camera_pos = d.cam_xpos[cam].copy()
+        self._camera_axes = d.cam_xmat[cam].reshape(3, 3).copy()
+        self._fovy = float(m.cam_fovy[cam])
+        self._tracker = RGBEdgeTracker(self._camera_pos, self._camera_axes, self._fovy)
         self.evaluator = GroundTruthEvaluator(m, d)
         self.reset(seed=seed)
 
@@ -59,7 +74,6 @@ class DVRKTissueEnv:
         self.disturbance.reset(spec.seed)
         m, d = self.model, self.data
         mj.mj_resetData(m, d)
-        d.plastic.fill(0.)
         self.arm.enable()
         self.arm.home()
         m.actuator_gainprm[:] = self._gain
@@ -75,9 +89,10 @@ class DVRKTissueEnv:
         self.evaluator.reset()
         if self.evaluator.plastic_max != 0.:
             raise RuntimeError("Nonzero plastic strain after reset")
-        self._edge = self.evaluator.rest_edge.copy()
-        self._gauge0 = self._edge_gaps()
-        return self._observe()
+        self._tracker.reset()
+        self._image_rng = np.random.default_rng(np.random.SeedSequence([spec.seed, 1]))
+        self._frame_index = -1
+        return self._publish_observation()
 
     def _drive_mode(self, drives: slice, start: np.ndarray, target: np.ndarray,
                     effort: np.ndarray | None) -> None:
@@ -135,15 +150,52 @@ class DVRKTissueEnv:
         # Refresh the current wrench and clearance without integrating twice.
         self.evaluator.update(closing, 0.)
         if (d.warning.number.any() or abs(d.time - time - self.dt) > 1e-9 or
-                not all(np.isfinite(x).all() for x in (d.qpos, d.qvel, d.qacc, d.plastic))):
+                not all(np.isfinite(x).all() for x in (d.qpos, d.qvel, d.qacc))):
             raise FloatingPointError(f"Unstable simulation at t={d.time}, warnings {d.warning.number}")
-        return self._observe()
+        return self._publish_observation()
 
-    def _edge_gaps(self):
-        # Visible pairs of landmarks across the width, one row apart.
-        free = self.evaluator.free
-        return np.linalg.norm(self.data.flexvert_xpos[free + 1]
-                              - self.data.flexvert_xpos[free], axis=1)
+    def _publish_observation(self) -> CRTKObservation:
+        obs = self._observe()
+        if self.oracle:
+            # Sample the physical pad resultant independently of scoring.
+            # The DV5 estimator models the sensor's readout noise.
+            force, *_ = pad_forces(self.model, self.data, self._pads, self._wrench)
+            return replace(obs, oracle_tension_N=force)
+        return obs
+
+    def _blackout(self, time: float) -> bool:
+        spec = self.faults.spec
+        elapsed = time + 1e-12 - spec.occlusion_start_s
+        return spec.visual_occlusion and 0 <= elapsed < spec.occlusion_duration_s
+
+    def _vision(self, time: float) -> VisualEdgeObservation:
+        # Schedule by simulation time, including an exposure on a shutter
+        # transition so even an outage shorter than a frame affects the pixels.
+        index = int(time * 30 + 1e-9)
+        dark = self._blackout(time)
+        if index == self._frame_index and dark == self._dark:
+            return self._tracker.sample(time)
+        self._frame_index, self._dark = index, dark
+        if self._sensor_renderer is None:
+            # Size this sensor's framebuffer independently of the video output.
+            vis = self.model.vis.global_
+            size = vis.offwidth, vis.offheight
+            try:
+                vis.offwidth, vis.offheight = 192, 144
+                self._sensor_renderer = mj.Renderer(self.model, width=192, height=144)
+            finally:
+                vis.offwidth, vis.offheight = size
+            self._sensor_renderer.scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = 0
+        renderer = self._sensor_renderer
+        renderer.update_scene(self.data, camera="endoscope", scene_option=self._options)
+        for view in renderer.scene.camera:
+            view.pos[:] = self._camera_pos
+            view.up[:] = self._camera_axes[:, 1]
+            view.forward[:] = -self._camera_axes[:, 2]
+            view.frustum_top = view.frustum_near * np.tan(np.deg2rad(self._fovy) / 2)
+            view.frustum_bottom = -view.frustum_top
+        self.camera_rgb = perturb_rgb(renderer.render(), self._image_rng, blackout=dark)
+        return self._tracker.update(self.camera_rgb, time)
 
     def _observe(self) -> CRTKObservation:
         m, d = self.model, self.data
@@ -164,29 +216,22 @@ class DVRKTissueEnv:
         jp, jv, jf, time = self.arm.measured_js()
         jaw, speed, effort, _ = self.arm.jaw.measured_js()
 
-        # Synthetic endoscopic edge tracker with 20 µm spatial quantization.
-        # No contact forces or plastic-state values enter the visual channel.
-        rest = self.evaluator.rest_edge
-        edge = rest + np.round((self.evaluator.edge_position() - rest) / .00002) * .00002
-        gap_change = np.round((self._edge_gaps() - self._gauge0) / .00002) * .00002
-        visual = self.faults.visual(VisualEdgeObservation(
-            time, edge, (edge - self._edge) / self.dt, float(rest[2] - edge[2]),
-            local_strain=float(np.max(gap_change / self._gauge0))))
-        self._edge = edge.copy()
+        visual = self._vision(time)
         return CRTKObservation(time, jp, jv, jf, self.arm.measured_cp(False),
                                self.arm.measured_cv(False),
-                               float(jaw[0]), float(speed[0]), float(effort[0]), visual,
-                               self.evaluator.traction_N if self.oracle else None)
+                               float(jaw[0]), float(speed[0]), float(effort[0]), visual)
 
     def render_rgb(self, width: int = 640, height: int = 480) -> np.ndarray:
-        """Offscreen endoscope RGB, with collision envelopes hidden."""
+        """Return the latest 192×144 sensor image or render a presentation view."""
+        if (width, height) == (192, 144):
+            return self.camera_rgb.copy()
         if self._renderer is None or (self._renderer.width, self._renderer.height) != (width, height):
-            self.close()
+            if self._renderer is not None:
+                self._renderer.close()
             self._renderer = mj.Renderer(self.model, width=width, height=height)
-        options = mj.MjvOption()
-        options.geomgroup[3] = 0
-        options.sitegroup[:] = 0
-        self._renderer.update_scene(self.data, camera="endoscope", scene_option=options)
+        if self._blackout(self.data.time):
+            return np.zeros((height, width, 3), dtype=np.uint8)
+        self._renderer.update_scene(self.data, camera="endoscope", scene_option=self._options)
         return self._renderer.render()
 
     def render(self, width: int = 640, height: int = 480) -> tuple[np.ndarray, np.ndarray]:
@@ -197,3 +242,6 @@ class DVRKTissueEnv:
         if self._renderer is not None:
             self._renderer.close()
             self._renderer = None
+        if self._sensor_renderer is not None:
+            self._sensor_renderer.close()
+            self._sensor_renderer = None

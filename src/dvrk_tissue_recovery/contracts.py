@@ -50,8 +50,10 @@ class VisualEdgeObservation:
     stretch_m: float  # estimated axial elongation relative to rest edge
     occluded: bool = False
     confidence: float = 1.0
-    # Optical change in spacing of two rows of edge landmarks.
+    # Apparent local elongation from the visible edge contour.
     local_strain: float | None = None
+    # The estimate can be predicted to the control clock between exposures.
+    capture_timestamp_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,10 @@ class EstimatorOutput:
     yield_score: float  # [0, 1] probability / score of plastic yield onset
     regime: RegimeEstimate
     contact_detected: bool
+    K_hat_N_per_m: float = 0.0
+    stiffness_variance: float = 0.0  # (N/m)^2
+    motor_weight: float = 0.0
+    rgb_weight: float = 0.0
 
 
 @dataclass(frozen=True)
