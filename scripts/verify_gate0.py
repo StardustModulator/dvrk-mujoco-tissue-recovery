@@ -9,16 +9,17 @@ import platform
 import sys
 
 os.environ.setdefault("MUJOCO_GL", "egl")
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
 import mujoco as mj
 import numpy as np
 
-from dvrk_tissue_recovery.arm import ROOT, check_arm, require
 from dvrk_tissue_recovery.bench.gate0 import check_steering
 from dvrk_tissue_recovery.frames import proof
-from dvrk_tissue_recovery.scene import DX, DY, MASS, NX, NY, THICKNESS, WET, YIELD, Specimen
-from dvrk_tissue_recovery.trial import MODES, PENETRATION_LIMIT_MM, Trial, check_plastic_units
+from dvrk_tissue_recovery.sim.arm import check_arm, require
+from dvrk_tissue_recovery.sim.scene import DX, DY, MASS, NX, NY, THICKNESS, WET, YIELD, Specimen
+from dvrk_tissue_recovery.sim.trial import MODES, PENETRATION_LIMIT_MM, Trial, check_plastic_units
 
 OUTPUT = ROOT / "gate0_results.json"
 
@@ -41,7 +42,7 @@ def verify(results, seeds):
         results["nplastic"] = trial.m.nplastic
         result = nominal[mode] = trial.run()
         require(result["passed"], f"Nominal {mode} failed {result['checks']}")
-        frames.extend(proof(trial, result))
+        frames.extend(proof(trial, result, ROOT))
     # A matching load at the same commanded displacement is the transfer
     # check. Local strain peaks may differ under mesh refinement.
     refined = results["hires"] = {}
@@ -60,7 +61,7 @@ def verify(results, seeds):
             f"Expected comparable first yield beyond the elastic stroke, got {onset} mm")
     wet = results["wet_low"] = Trial(specimen, "slip", wet_mu=.12).run()
     require(wet["passed"], f"Lower wet friction failed {wet['checks']}")
-    results["steering"] = check_steering(render=True)
+    results["steering"] = check_steering(render=True, root=ROOT)
     frames.append(results["steering"]["frame"])
     require(len(frames) == 5, "Incomplete render set")
     print("Both meshes, wet friction endpoints and CBF steering passed.", flush=True)

@@ -5,11 +5,14 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sys
 from urllib.request import urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from dvrk_tissue_recovery.assets import ASSET_DIR
 
 COMMIT = "85543781b1420c6e2618087c6cec9ac50ae75e49"
 BASE = f"https://raw.githubusercontent.com/jhu-dvrk/dvrk_model/{COMMIT}"
-ASSETS = Path(__file__).resolve().parents[1] / "assets"
 HOUSING_STL = "cc7858e52ed73e19c4bd3db5fa525946f96181c7eeebb2fa424e43e5394ed675"
 
 
@@ -24,8 +27,8 @@ def main():
     group.add_argument("--source", type=Path, help="Use a local dvrk_model tree offline")
     group.add_argument("--check", action="store_true", help="Check installed files offline")
     args = parser.parse_args()
-    manifest = json.loads((ASSETS / "meshes.json").read_text())
-    output = ASSETS / "meshes"
+    manifest = json.loads((ASSET_DIR / "meshes.json").read_text())
+    output = ASSET_DIR / "meshes"
     pending = {}
     for src, expected in manifest.items():
         dest = output / Path(src).name

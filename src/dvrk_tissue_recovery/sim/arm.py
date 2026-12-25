@@ -1,13 +1,11 @@
 """Classic PSM structure, collision and full-travel mechanical checks."""
 from itertools import product
-from pathlib import Path
 
 import mujoco as mj
 import numpy as np
 
-from .assets import PSM_CLASSIC as PSM
+from ..assets import PSM_CLASSIC
 
-ROOT = Path(__file__).resolve().parents[2]
 DRIVES = ("yaw", "pitch", "insertion", "roll", "wrist_pitch", "wrist_yaw", "jaw_1", "jaw_2")
 MIMICS = ("pitch_2", "pitch_4", "pitch_6", "pitch_5", "pitch_3")
 RATIOS = np.array([1, -1, 1, -1, 1])
@@ -24,7 +22,7 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
-def equality_counts(m):
+def equality_counts(m: mj.MjModel) -> dict[str, int]:
     """Count constraints in the compiled model, including inactive ones."""
     welds = int(np.count_nonzero(m.eq_type == mj.mjtEq.mjEQ_WELD))
     connects = int(np.count_nonzero(m.eq_type == mj.mjtEq.mjEQ_CONNECT))
@@ -170,5 +168,5 @@ def sweep(m, dynamic):
 
 
 def check_arm():
-    model = mj.MjModel.from_xml_path(str(PSM))
+    model = mj.MjModel.from_xml_path(str(PSM_CLASSIC))
     return dict(**inspect_arm(model), fk=sweep(model, False), dynamic=sweep(model, True))

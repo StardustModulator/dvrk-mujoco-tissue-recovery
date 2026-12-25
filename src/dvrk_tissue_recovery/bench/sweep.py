@@ -15,7 +15,7 @@ import numpy as np
 import scipy
 
 from ..contracts import EpisodeMetrics
-from ..scene import build
+from ..sim.scene import build
 from .harness import METHODS, SCENARIOS, generate_scenarios, run_episode
 from .integration import (
     CONTROL_HZ, DURATION_S, TissueEnvironment, controller_factory, estimator_factory,

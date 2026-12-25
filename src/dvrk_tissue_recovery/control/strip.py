@@ -7,8 +7,8 @@ from math import sin
 import numpy as np
 
 from ..contracts import RecoveryAction, RegimeEstimate
-from .baselines import CBFNoRecoveryController, FullSafetyRecoveryController
 from .cbf_qp import RobustISSfCBFQP, CylinderFixture
+from .safety_fsm import SafetySupervisor
 
 
 class StripController:
@@ -21,9 +21,9 @@ class StripController:
             # Conservatively extend the bed vessel along Y. Reserve 0.35 mm
             # for the difference between setpoint and measured tip motion.
             fixtures=[CylinderFixture([-.0036, 0., .1124], [0., 1., 0.], .0043 + .00035)])
-        self.control = (FullSafetyRecoveryController(
+        self._step = (SafetySupervisor(
             qp, recovery_time_s=.54, saturation_timeout_s=.20, occlusion_timeout_s=.70,
-            regrasp_depth_m=.0014) if recovery else CBFNoRecoveryController(qp))
+            regrasp_depth_m=.0014).step if recovery else qp.solve)
         self.previous = None
         self.retried = False
 
@@ -57,7 +57,7 @@ class StripController:
             u[2] = 0.
         if est.regime is RegimeEstimate.YIELD_ONSET:
             u[2] = max(0., u[2])
-        cmd = self.control.step(obs, est, u, jaw)
+        cmd = self._step(obs, est, u, jaw)
         self.retried |= cmd.recovery_action == RecoveryAction.REGRASP
         # The arm integrates a mount-relative setpoint. Cancel measured
         # support motion even when holding a fixed world pose.

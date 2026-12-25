@@ -15,11 +15,10 @@ dependencies = [
     "scipy>=1.13",
     "pillow>=10.0",
     "matplotlib>=3.8",
-    "osqp>=0.6.7",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "setuptools>=68", "wheel"]
 
 [project.scripts]
 dvrk-demo = "dvrk_tissue_recovery.bench.demo:main"
@@ -27,6 +26,12 @@ dvrk-demo = "dvrk_tissue_recovery.bench.demo:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"dvrk_tissue_recovery.assets" = [
+    "*.xml", "*.json", "meshes/*.stl", "meshes/*.obj", "meshes/*.mtl",
+]
+
 [tool.pytest.ini_options]
+pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-q"

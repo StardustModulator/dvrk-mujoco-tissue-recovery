@@ -1,0 +1,56 @@
+"""Exercise the built distribution without inheriting an editable source tree."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def test_installed_wheel_loads_models(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    project = tmp_path / "project"
+    shutil.copytree(root / "src", project / "src",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
+    for name in ("pyproject.toml", "README.md", "LICENSE", "NOTICE"):
+        shutil.copy2(root / name, project)
+    pip = [sys.executable, "-I", "-m", "pip"]
+    subprocess.run([*pip, "wheel", "--no-index", "--no-deps", "--no-build-isolation",
+                    str(project)], cwd=tmp_path, check=True)
+    wheel, = tmp_path.glob("*.whl")
+    target = tmp_path / "installed"
+    subprocess.run([*pip, "install", "--no-index", "--no-deps", "--target", str(target),
+                    str(wheel)], cwd=tmp_path, check=True)
+    # A stray editable install or PYTHONPATH must not mask an incomplete wheel.
+    smoke = """
+from importlib.metadata import distribution
+from importlib.util import find_spec
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+import mujoco
+from dvrk_tissue_recovery import DVRKTissueEnv, Specimen, Trial
+from dvrk_tissue_recovery.assets import ASSET_DIR, PSM_CLASSIC, asset_paths
+from dvrk_tissue_recovery.sim import inspect_arm
+
+dist = distribution("dvrk-mujoco-tissue-recovery")
+assert any(f.name == "NOTICE" for f in dist.files)
+assert all("osqp" not in dep.lower() for dep in dist.requires)
+assert ASSET_DIR.is_relative_to(sys.argv[1])
+assert all(path.is_file() for path in asset_paths().values())
+for legacy in ("arm", "scene", "trial", "control.baselines"):
+    assert find_spec(f"dvrk_tissue_recovery.{legacy}") is None
+for source in json.loads((ASSET_DIR / "meshes.json").read_text()):
+    mesh = ASSET_DIR / "meshes" / Path(source).name
+    assert (mesh.with_suffix(".stl") if mesh.suffix == ".dae" else mesh).is_file(), mesh
+model = mujoco.MjModel.from_xml_path(str(PSM_CLASSIC))
+assert inspect_arm(model)["neq_grasp"] == 0
+assert Trial(Specimen(), "elastic").m.nflex == 1
+for mode, vertices in (("fast", 70), ("hires", 126)):
+    env = DVRKTissueEnv(mode)
+    assert env.model.nflexvert == vertices
+    assert env.model.nmesh == model.nmesh > 0
+    assert env.step().timestamp > 0.
+    env.close()
+"""
+    subprocess.run([sys.executable, "-I", "-c", smoke, str(target)],
+                   cwd=tmp_path, check=True)

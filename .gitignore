@@ -4,8 +4,7 @@ __pycache__/
 .pytest_cache/
 .work/
 .worktrees/
-.codex_*.log
-.codex_*_prompt.txt
+.codex_*
 MUJOCO_LOG.TXT
 dist/
 build/

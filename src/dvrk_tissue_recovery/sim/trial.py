@@ -6,8 +6,8 @@ import numpy as np
 
 from .arm import RATIOS, check_structure, equality_counts, require
 from .scene import CLOSE, DROP_AT, OPEN, START, WET, build
-from .sim.evaluator import pad_forces, vessel_clearance
-from .sim.kinematics import DRIVEN, JAW_1, JAW_2
+from .evaluator import pad_forces, vessel_clearance
+from .kinematics import DRIVEN, JAW_1, JAW_2
 
 MODES = ("elastic", "slip", "plastic")
 PENETRATION_LIMIT_MM = .18

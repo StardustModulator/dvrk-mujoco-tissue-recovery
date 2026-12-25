@@ -1,18 +1,20 @@
 """Gate 0 vessel steering check and synchronized contact replay."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import mujoco as mj
 import numpy as np
 
 from .. import frames
-from ..arm import require
 from ..contracts import RegimeEstimate, SafetyTier
-from ..scene import CLOSE, DX, LENGTH, NX, NY, OPEN, THICKNESS, Specimen
-from ..trial import ELASTIC_STROKE, Trial
+from ..sim.arm import require
+from ..sim.scene import CLOSE, DX, LENGTH, NX, NY, OPEN, THICKNESS, Specimen
+from ..sim.trial import ELASTIC_STROKE, Trial
 from .demo import Telemetry, render_split_screen_video, tissue_perimeter
 
 
-def check_steering(render=False):
+def check_steering(render=False, *, root=Path(".")):
     """Compare matched straight and CBF-filtered 13.2 mm commands at 100 Hz."""
     from ..control.strip import StripController
     from ..perception.strip import StripEstimator
@@ -48,7 +50,7 @@ def check_steering(render=False):
         require(results["straight"]["min_clearance_mm"] <= 0 < results["cbf"]["min_clearance_mm"],
                 "Expected only the straight pull to enter the vessel")
         if render:
-            results["frame"] = frames.steering(env, results)
+            results["frame"] = frames.steering(env, results, root)
         return results
     finally:
         env.close()

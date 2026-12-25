@@ -5,7 +5,8 @@ import xml.etree.ElementTree as ET
 import mujoco as mj
 import numpy as np
 
-from .assets import SCENE, TISSUE_FAST, tissue_path
+from ..assets import SCENE, TISSUE_FAST, tissue_path
+from ..crtk import JAW_CLOSE as CLOSE, JAW_OPEN as OPEN
 
 # The fast asset is also the nominal specimen definition for Gate 0.
 _flap = ET.parse(TISSUE_FAST).find("worldbody/flexcomp")
@@ -20,8 +21,6 @@ YIELD = float(_material.get("yield").split()[0])
 YOUNG = float(_material.get("young"))
 MU = float(_flap.find("contact").get("friction").split()[0])
 START = .12
-OPEN = .24
-CLOSE = .038
 WET = .2
 DROP_AT = .008
 
