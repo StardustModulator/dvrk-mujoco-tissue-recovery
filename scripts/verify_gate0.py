@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed local verification for the Classic PSM contact-only recovery gate."""
+"""Verify Gate 0 v2 contact mechanics and vessel steering in MuJoCo."""
 import argparse
 from dataclasses import asdict
 import json
@@ -9,12 +9,13 @@ import platform
 import sys
 
 os.environ.setdefault("MUJOCO_GL", "egl")
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import mujoco as mj
 import numpy as np
 
 from dvrk_tissue_recovery.arm import ROOT, check_arm, require
+from dvrk_tissue_recovery.bench.gate0 import check_steering
 from dvrk_tissue_recovery.frames import proof
 from dvrk_tissue_recovery.scene import DX, DY, MASS, NX, NY, THICKNESS, WET, YIELD, Specimen
 from dvrk_tissue_recovery.trial import MODES, PENETRATION_LIMIT_MM, Trial, check_plastic_units
@@ -41,7 +42,28 @@ def verify(results, seeds):
         result = nominal[mode] = trial.run()
         require(result["passed"], f"Nominal {mode} failed {result['checks']}")
         frames.extend(proof(trial, result))
-    require(len(frames) == 4, "Incomplete render set")
+    # A matching load at the same commanded displacement is the transfer
+    # check. Local strain peaks may differ under mesh refinement.
+    refined = results["hires"] = {}
+    for mode in MODES:
+        trial = Trial(specimen, mode, tissue_mode="hires")
+        results["hires_vertices"] = trial.m.nflexvert
+        results["hires_stretch_yield"] = float(trial.m.flex_yield[0, 0])
+        result = refined[mode] = trial.run()
+        require(result["passed"], f"Refined {mode} failed {result['checks']}")
+    dry = nominal["elastic"]
+    require(2.5 <= dry["hold_traction_N"] <= 3., "Nominal grip failed the 2.5–3 N hold")
+    require(abs(refined["elastic"]["hold_traction_N"]/dry["hold_traction_N"] - 1) < .1,
+            "Refined traction differs by over 10%")
+    onset = [row["plastic"]["first_yield"]["extension_mm"] for row in (nominal, refined)]
+    require(min(onset) > 15 and abs(onset[0] - onset[1]) < 1,
+            f"Expected comparable first yield beyond the elastic stroke, got {onset} mm")
+    wet = results["wet_low"] = Trial(specimen, "slip", wet_mu=.12).run()
+    require(wet["passed"], f"Lower wet friction failed {wet['checks']}")
+    results["steering"] = check_steering(render=True)
+    frames.append(results["steering"]["frame"])
+    require(len(frames) == 5, "Incomplete render set")
+    print("Both meshes, wet friction endpoints and CBF steering passed.", flush=True)
 
     rows = results["randomized_trials"] = []
     for seed in range(1, seeds + 1):
@@ -60,7 +82,7 @@ def verify(results, seeds):
     steps = sum(h["hold_steps"] for h in holds)
     seconds = sum(h["hold_wall_s"] for h in holds)
     sps = steps/seconds if seconds else 0.
-    trials = [row[mode] for row in [nominal, *rows] for mode in MODES]
+    trials = [row[mode] for row in [nominal, refined, *rows] for mode in MODES] + [wet]
     results["reliability"] = dict(
         seeds=seeds, successes=counts, paired_hold_and_slip_successes=paired,
         success_rates={mode: n/seeds for mode, n in counts.items()},
@@ -86,15 +108,17 @@ def summary(r):
     e, w, p = (r["nominal"][mode] for mode in MODES)
     f1, f2 = e["samples"]["pinch"]["normal_N"]
     print(f"""
-HARD GATE 0   PASS     MuJoCo {mj.__version__}   {r['renderer']}   {len(r['frames'])} PNGs
+HARD GATE 0 v2   PASS     MuJoCo {mj.__version__}   {r['renderer']}   {len(r['frames'])} PNGs
 PSM  {arm['moving_mass_kg']:.9f} kg moving, link inertias OK, self-collision ON
-     {arm['collision_geoms']} active shapes, {len(arm['excluded_pairs'])} adjacent exclusions, {arm['neq']} mimics, neq_grasp={arm['neq_grasp']}, welds={arm['welds']}
+     {arm['collision_geoms']} active shapes, {len(arm['excluded_pairs'])} adjacent exclusions, {arm['mimics']} mimics, neq_grasp={arm['neq_grasp']}, welds={arm['welds']}, connects={arm['connects']}
      Effort caps in Nm (insertion in N)  {arm['effort_limits_Nm_or_N']}
 FK   {fk['samples']} poses, max shaft / cannula RCM {fk['shaft_rcm_max_mm']:.12g} / {fk['cannula_rcm_max_mm']:.12g} mm
 Step {dyn['samples']} steps, RCM {dyn['shaft_rcm_max_mm']:.12g} / {dyn['cannula_rcm_max_mm']:.12g} mm, max mimic {dyn['mimic_max_rad']:.5g} rad
      Max self-penetration {max(fk['max_self_penetration_mm'], dyn['max_self_penetration_mm']):.3g} mm
-Sheet {NX*NY} vertices, E={r['tissue']['young_Pa']:.0f} Pa, yield={YIELD}, pinch {f1:.5f} / {f2:.5f} N
-Elastic  {e['stretch_mm']:.5f} mm, recovered {e['recovered_mm']:.5f} mm, set {e['permanent_set_fraction']:.5%}, peak plastic strain {e['plastic_max']:.5g}
+Flap {NX*NY} vertices, E={r['tissue']['young_Pa']:.0f} Pa, yield={YIELD}, pinch {f1:.5f} / {f2:.5f} N
+Elastic  {e['hold_traction_N']:.6f} N fast / {r['hires']['elastic']['hold_traction_N']:.6f} N hires
+         {e['stretch_mm']:.5f} mm, recovered {e['recovered_mm']:.5f} mm, set {e['permanent_set_fraction']:z.5%}, peak plastic strain {e['plastic_max']:.5g}
+Vessel   minimum clearance {r['steering']['straight']['min_clearance_mm']:.6f} mm naive / {r['steering']['cbf']['min_clearance_mm']:.6f} mm CBF
 Wet      mu {r['tissue']['mu']} -> {w['observed_wet_mu']}, slide {w['sliding_to_last_contact_mm']:.4f} mm to last contact at +{w['last_contact_after_drop_s']*1000:.1f} ms
          {w['slip_mm']:.4f} mm total relative travel, {sum(w['samples']['hold']['contacts'])} contacts, peak plastic strain {w['plastic_max']:.5g}
 Plastic  {p['stretch_mm']:.4f} mm, peak plastic strain {p['plastic_max']:.6f} (raw {p['plastic_max_raw_m2']:.6g} m²)
@@ -111,7 +135,7 @@ def main():
     args = parser.parse_args()
     if args.seeds < 10:
         parser.error("Gate 0 requires at least 10 randomized seeds")
-    results = dict(passed=False, python=platform.python_version(), mujoco=mj.__version__,
+    results = dict(gate_version=2, passed=False, python=platform.python_version(), mujoco=mj.__version__,
                    numpy=np.__version__, renderer=os.environ["MUJOCO_GL"])
     try:
         verify(results, args.seeds)

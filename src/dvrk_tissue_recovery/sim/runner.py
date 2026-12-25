@@ -6,10 +6,9 @@ from dataclasses import replace
 import mujoco as mj
 import numpy as np
 
-from ..assets import SCENE, TISSUE_FAST, tissue_path
 from ..contracts import CRTKObservation, FaultSpec, VisualEdgeObservation
 from ..crtk import CRTKArm
-from ..scene import CLOSE, OPEN, START
+from ..scene import CLOSE, OPEN, START, build
 from .disturbance import TransmissionDisturbance
 from .evaluator import GroundTruthEvaluator
 from .faults import FaultInjector
@@ -26,11 +25,8 @@ class DVRKTissueEnv:
 
     def __init__(self, tissue_mode: str = "fast", *, fault_spec: FaultSpec = FaultSpec(),
                  seed: int | None = None, control_dt: float = .01, oracle: bool = False):
-        # Override only the tissue include in MuJoCo's in-memory file system.
-        tissue = tissue_path(tissue_mode)
         self.tissue_mode = tissue_mode
-        self.model = m = mj.MjModel.from_xml_path(
-            str(SCENE), assets={TISSUE_FAST.name: tissue.read_bytes()})
+        self.model = m = build(tissue_mode=tissue_mode)
         if (m.joint("mount_y").id != MOUNT or
                 not np.array_equal(m.actuator_trnid[:, 0], np.arange(DRIVEN.start, DRIVEN.stop))):
             raise ValueError("Expected mount slide followed by eight Classic drives")
@@ -146,7 +142,7 @@ class DVRKTissueEnv:
         return self._observe()
 
     def _edge_gaps(self):
-        # Five visible pairs of landmarks across the width, one row apart.
+        # Visible pairs of landmarks across the width, one row apart.
         free = self.evaluator.free
         return np.linalg.norm(self.data.flexvert_xpos[free + 1]
                               - self.data.flexvert_xpos[free], axis=1)

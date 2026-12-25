@@ -1,33 +1,58 @@
-<mujoco model="Classic PSM tensile test">
+<mujoco model="Classic PSM flap retraction">
   <compiler angle="radian"/>
   <asset>
     <model name="classic" file="psm_classic.xml"/>
+    <material name="fascia" rgba=".87 .71 .61 1" specular=".12" shininess=".24"/>
+    <material name="cushion" rgba=".81 .55 .47 1" specular=".16" shininess=".26"/>
+    <material name="vessel" rgba=".12 .55 .59 .84" specular=".35" shininess=".48"/>
+    <texture name="studio" type="skybox" builtin="gradient" rgb1=".67 .72 .74" rgb2=".91 .88 .81" width="256" height="1536"/>
   </asset>
+  <default>
+    <default class="anatomy">
+      <geom type="ellipsoid" material="fascia" density="0" group="2" contype="0" conaffinity="0"/>
+    </default>
+  </default>
   <visual>
     <global offwidth="1280" offheight="960"/>
-    <map znear=".0005" zfar="10"/>
+    <map znear=".0005" zfar="10" shadowscale="1.2"/>
     <quality shadowsize="2048" offsamples="4"/>
-    <headlight ambient=".18 .18 .20" diffuse=".28 .28 .30" specular=".16 .17 .2"/>
+    <headlight ambient=".34 .34 .35" diffuse=".18 .18 .18" specular=".18 .18 .2"/>
   </visual>
   <worldbody>
     <!-- Inverted RCM. Only the robot moves with the trocar. -->
     <body name="trocar" quat="0 1 0 0">
-      <!-- Prescribed mount. Large reflected inertia suppresses backdrive. -->
       <inertial mass="1" pos="0 0 0" diaginertia="1 1 1"/>
       <joint name="mount_y" type="slide" axis="0 -1 0" armature="10000"/>
       <attach model="classic" prefix="arm/"/>
     </body>
-    <camera name="endoscope" pos=".067 -.036 .126" xyaxes=".036 .067 0  0 0 1" fovy="51"/>
-    <light type="directional" pos=".1 -.1 .2" dir="-.85 .65 -.6"
-           diffuse=".67 .6 .55" specular=".6 .55 .5" castshadow="false"/>
-    <light type="directional" pos="-.1 -.1 .15" dir=".9 .3 -.15"
-           diffuse=".24 .34 .45" specular=".4 .5 .65" castshadow="false"/>
-    <geom name="support" type="box" pos="0 0 .1565" size=".0018 .006 .001"
-          rgba=".23 .39 .47 1" group="2" contype="0" conaffinity="0"/>
-    <geom name="no_go" type="sphere" pos="0 .010 .110" size=".004"
-          rgba=".96 .16 .26 .42" contype="0" conaffinity="0"/>
-    <geom name="backdrop" type="box" pos="-.035 0 .126" size=".001 .19 .12"
-          rgba=".07 .13 .18 1" contype="0" conaffinity="0"/>
+    <camera name="endoscope" pos=".086 -.032 .120" xyaxes=".032 .086 0  .004 -.00149 .092" fovy="46"/>
+    <camera name="oblique_3q" pos=".061 -.054 .108" xyaxes=".054 .061 0  .012 -.0106 .0815" fovy="52"/>
+    <camera name="side_profile" pos=".016 .048 .115" xyaxes="-.048 .016 0  0 0 1" fovy="28"/>
+    <camera name="arm_overview" pos="1.08 -.26 -.23" xyaxes=".56 1.08 0  0 0 1" fovy="51"/>
+    <light type="spot" pos=".081 -.061 .191" dir="-.081 .061 -.065" cutoff="45" exponent="1"
+           diffuse=".43 .42 .41" specular=".5 .49 .47" castshadow="true"/>
+    <light type="directional" pos=".06 .1 .09" dir="-.55 -.85 .2"
+           diffuse=".32 .35 .38" specular=".32 .35 .42" castshadow="false"/>
+    <!-- Static anatomy. Only the superior row of the flap is fixed. -->
+    <body name="bed" childclass="anatomy">
+      <geom type="box" pos="-.026 0 .123" size=".01 .088 .062" rgba=".72 .70 .65 1"/>
+      <geom pos="-.018 0 .123" size=".012 .082 .060"/>
+      <geom pos="-.013 -.041 .136" size=".012 .022 .047" euler="-.24 0 0" material="cushion"/>
+      <geom pos="-.013 .042 .115" size=".012 .023 .052" euler="-.21 0 0" material="cushion"/>
+      <geom pos="-.011 0 .162" size=".011 .04 .018"/>
+      <geom name="support" pos="-.006 0 .161" size=".009 .022 .011" rgba=".92 .52 .46 1"/>
+      <!-- A vascular branch and its virtual exclusion envelope. Both are
+           non-colliding so a clearance violation remains observable. -->
+      <geom type="capsule" fromto="-.0036 -.026 .1124 -.0036 .026 .1124" size=".00165" material="vessel"/>
+      <geom type="capsule" fromto="-.0036 -.026 .1124 -.009 -.044 .118" size=".00165" material="vessel"/>
+      <geom type="capsule" fromto="-.0036 .026 .1124 -.009 .04 .109" size=".00165" material="vessel"/>
+      <geom type="capsule" fromto="-.0036 .016 .1124 -.006 .035 .135" size=".001" material="vessel"/>
+      <geom type="capsule" fromto="-.0036 -.015 .1124 -.014 -.045 .094" size=".0012" material="vessel"/>
+      <geom type="capsule" fromto="-.0045 .022 .1195 -.008 .022 .128" size=".00055" material="vessel"/>
+      <geom type="capsule" fromto="-.006 -.022 .108 -.009 -.023 .099" size=".00065" material="vessel"/>
+      <geom name="no_go" type="capsule" fromto="-.0036 -.021 .1124 -.0036 .021 .1124"
+            size=".0043" rgba=".05 .95 1 .38"/>
+    </body>
   </worldbody>
   <include file="tissue_fast.xml"/>
 </mujoco>

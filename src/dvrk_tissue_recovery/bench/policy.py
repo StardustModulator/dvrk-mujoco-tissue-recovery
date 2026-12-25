@@ -11,11 +11,11 @@ from ..contracts import CRTKObservation
 
 
 def axial_state(obs: CRTKObservation) -> np.ndarray:
-    """Clock, jaw angle, visible extension and axial velocity for the hanging strip."""
+    """Clock, jaw angle, visible extension and axial velocity for the anchored flap."""
     return np.array([obs.timestamp, obs.jaw_pos, obs.visual_edge.stretch_m, obs.ee_vel[2]])
 
 
-def scripted_demos(n: int = 16, seed: int = 0, dt: float = 0.01):
+def scripted_demos(n: int = 24, seed: int = 0, dt: float = 0.01):
     """Generate inexpensive kinematic close/pull/hold demonstrations in SI units.
 
     The nominal stroke is down (-Z). These training traces contain no simulator
@@ -27,12 +27,14 @@ def scripted_demos(n: int = 16, seed: int = 0, dt: float = 0.01):
     for _ in range(n):
         start = rng.uniform(0.29, 0.33)
         duration = rng.uniform(0.65, 0.85)
-        stroke = rng.uniform(0.0065, 0.0075)
+        stroke = rng.uniform(0.0128, 0.0136)
         angle = 0.24 - 0.202 * np.clip((t - 0.08) / 0.15, 0, 1)
         phase = np.clip((t - start) / duration, 0, 1) * np.pi
         stretch = stroke * (1 - np.cos(phase)) / 2
         vz = -stroke * np.pi * np.sin(phase) / (2 * duration)
-        states = np.column_stack((t, angle, stretch, vz))
+        # The nominal loaded hinge sits at 0.142 rad in Gate 0. Separate
+        # the expected measured opening from the smaller closure command.
+        states = np.column_stack((t, np.maximum(angle, .142), stretch, vz))
         actions = np.column_stack((np.zeros((len(t), 2)), vz, angle))
         # Perturb observed jaw, edge and velocity independently of targets.
         # Otherwise a low-MSE solution just echoes the current jaw and speed.

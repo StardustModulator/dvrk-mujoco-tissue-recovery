@@ -66,7 +66,7 @@ def test_scripted_policy():
     for i in range(150):
         _, _, vz, jaw = policy.act([i * .01, jaw, stretch, vz])
         stretch -= vz * .01
-    assert .03 < jaw < .06 and .006 < stretch < .008
+    assert .03 < jaw < .06 and .012 < stretch < .014
 
 
 def test_exact_binomial_limits_and_seeded_bootstrap():

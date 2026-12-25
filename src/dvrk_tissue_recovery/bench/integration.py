@@ -9,7 +9,7 @@ from functools import partial
 import numpy as np
 
 from ..contracts import FaultSpec, RecoveryAction, RegimeEstimate
-from .demo import Telemetry, render_split_screen_video
+from .demo import Telemetry, render_split_screen_video, tissue_perimeter
 from .harness import Sample, run_benchmark, run_episode
 from .policy import ActionChunkedBC, scripted_demos
 
@@ -39,7 +39,7 @@ class TissueEnvironment:
     def _sample(self, obs):
         e = self.env.evaluator
         dt = self.env.dt if obs.timestamp > 0 else 0.
-        self.overload_s = self.overload_s + dt if e.traction_N > .025 else 0.
+        self.overload_s = self.overload_s + dt if e.traction_N > 3.5 else 0.
         self.blind_s = self.blind_s + dt if obs.visual_edge.occluded else 0.
         # Predeclared evaluation labels, independent of estimator and controller.
         required = (e.plastic_yield_violated or e.nogo_violated
@@ -79,7 +79,7 @@ def run_integrated(n_seeds=100, seed=0, *, policy=None, duration_s=DURATION_S, t
 def _outline(env, grid, rgb):
     """Project the tissue perimeter with the simulated pinhole endoscope."""
     vertices = env.data.flexvert_xpos.reshape(*grid.shape, 3)
-    xyz = np.concatenate((vertices[0], vertices[-1, ::-1]))
+    xyz = tissue_perimeter(vertices)
     local = (xyz - env.data.cam_xpos[0]) @ env.data.cam_xmat[0].reshape(3, 3)
     height, width = rgb.shape[:2]
     focal = height / (2 * np.tan(np.deg2rad(env.model.cam_fovy[0]) / 2))
