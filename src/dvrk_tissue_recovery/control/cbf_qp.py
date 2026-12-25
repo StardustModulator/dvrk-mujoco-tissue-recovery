@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import Enum
 from math import inf, isfinite, sqrt
 from time import perf_counter_ns
 from typing import Protocol
@@ -15,6 +17,24 @@ Vector = NDArray[np.float64]
 _TOL = 1e-12
 # Six box rows, three fixed barrier/slack rows, then one row per fixture.
 _STRAIN, _FORCE, _SLACK, _FIRST_FIXTURE = 6, 7, 8, 9
+
+
+class ReleasePhase(str, Enum):
+    SAFE_UNLOAD = "safe_unload"
+    SAFE_RELEASE_FREEZE = "safe_release_freeze"
+
+
+@dataclass(frozen=True)
+class QPResult(CBFCommand):
+    """Per-command activity flags for computing rates over control ticks."""
+
+    force_barrier_active: bool = False
+    strain_barrier_active: bool = False
+    nogo_barrier_active: bool = False
+    velocity_box_active: bool = False
+    K_eff: float = 0.
+    tension_uncertainty_N: float = 0.
+    release_phase: ReleasePhase | None = None
 
 
 def _vector(value: ArrayLike) -> Vector:
@@ -83,6 +103,22 @@ class CylinderFixture(SphereFixture):
         return distance - self.radius_m, normal
 
 
+class CapsuleFixture(CylinderFixture):
+    """Exclude the radius around a finite segment, including spherical caps."""
+
+    def __init__(self, start: ArrayLike, end: ArrayLike, radius_m: float) -> None:
+        a, b = _vector(start), _vector(end)
+        super().__init__((a + b) / 2., b - a, radius_m)
+        self.half_length_m = float(np.linalg.norm(b - a)) / 2.
+
+    def barrier(self, position: Vector) -> tuple[float, Vector]:
+        r = position - self.center
+        along = max(-self.half_length_m, min(self.half_length_m, self.axis @ r))
+        delta = r - along * self.axis
+        distance = float(np.linalg.norm(delta))
+        return distance - self.radius_m, delta / distance if distance > _TOL else self._escape
+
+
 def _project(
     target: Vector, A: Vector, b: Vector, order: tuple[int, ...]
 ) -> tuple[Vector, tuple[int, ...]]:
@@ -118,10 +154,12 @@ def _project(
 class RobustISSfCBFQP:
     """Filter a policy or admittance velocity using only observations and estimates.
 
-    For unit pull axis a and stiffness K [N/m], the assumed rates are
-    F_dot = K a·u and strain_dot = a·u / rest_length_m. The force row is
+    Solve for the actual mount-relative command u. The objective tracks
+    u_nom in world axes, where v = u + v_mount. For unit pull axis a and
+    stiffness K [N/m], F_dot = K a·v and strain_dot = a·v / rest_length_m.
+    With h_force = F_max - F_hat(t) - Delta_F(t), the force row is
 
-        K a·u <= alpha_force h_force - issf_gain ||K a||² + delta.
+        K a·v <= alpha_force h_force - issf_gain ||K a||² + delta.
 
     The squared Lie derivative term reserves margin for velocity disturbances.
     Strain and signed fixture distances have independent, hard rate bounds.
@@ -138,6 +176,7 @@ class RobustISSfCBFQP:
         v_max: float = 0.04, w_slack: float = 1e4, issf_gain: float = 1e-4,
         alpha_force: float = 20., alpha_strain: float = 20., alpha_nogo: float = 20.,
         fixtures: Sequence[Fixture] = (), strain_reserve_m: float = 0.,
+        nogo_reserve_m: float = 0.,
     ) -> None:
         if not all(0 < x < inf for x in (F_max, eps_max, rest_length_m, v_max,
                                           w_slack, alpha_force, alpha_strain, alpha_nogo)):
@@ -148,16 +187,20 @@ class RobustISSfCBFQP:
         self.F_max, self.eps_max, self.K_eff = F_max, eps_max, K_eff
         self.v_max, self.rest_length_m = v_max, rest_length_m
         self.alpha_force, self.alpha_strain, self.alpha_nogo = alpha_force, alpha_strain, alpha_nogo
-        if not 0 <= strain_reserve_m < eps_max * rest_length_m:
+        if not (0 <= strain_reserve_m < eps_max * rest_length_m and 0 <= nogo_reserve_m < inf):
             raise ValueError("Invalid tracking reserve")
         self.strain_reserve_m = strain_reserve_m
+        self.nogo_reserve_m = nogo_reserve_m
         self.issf_gain = issf_gain
         self.fixtures = tuple(fixtures)
 
         # z = [u, sqrt(2 w_slack) delta] turns the objective into half
-        # the squared distance to [u_nom, 0]. Only force can use slack.
+        # the squared distance to [u_nom - v_mount, 0]. Only force can use slack.
         self._A = np.zeros((_FIRST_FIXTURE + len(self.fixtures), 4))
         self._b = np.full(len(self._A), v_max, dtype=float)
+        # Budget the projection tolerance inside the box, so even a one-ulp
+        # roundoff at a corner needs no subsequent velocity clipping.
+        self._b[:6] = max(0., v_max - _TOL)
         self._A[:3, :3], self._A[3:6, :3] = np.eye(3), -np.eye(3)
         self._A[_STRAIN, :3] = self.pull_axis
         self._A[_FORCE, 3] = -1 / sqrt(2 * w_slack)
@@ -177,12 +220,21 @@ class RobustISSfCBFQP:
             if not isfinite(h):
                 raise ValueError("Invalid clearance")
             h_nogo = min(h_nogo, h)
-            self._A[i, :3], self._b[i] = -_vector(normal), self.alpha_nogo * h
+            self._A[i, :3] = -_vector(normal)
+            self._b[i] = self.alpha_nogo * (h - self.nogo_reserve_m)
         return h_force, h_strain, h_nogo
 
-    def _backoff(self) -> Vector:
+    def stiffness(self, est: EstimatorOutput, override: float | None) -> float:
+        """An explicit per-step value takes precedence over the sensor estimate."""
+        if override is not None:
+            return override
+        return getattr(est, "K_hat_N_per_m", 0.) or self.K_eff
+
+    def _backoff(self, mount: Vector) -> Vector:
         """Damp the axial retreat to respect all fixtures, or hold if blocked."""
-        u = -0.25 * self.v_max * self.pull_axis
+        u = -0.25 * self.v_max * self.pull_axis - mount
+        if np.max(abs(u)) > self.v_max:
+            u = np.clip(u, -self.v_max, self.v_max)
         scale = 1.
         for row, bound in zip(self._A[_FIRST_FIXTURE:, :3], self._b[_FIRST_FIXTURE:]):
             approach = row @ u
@@ -196,46 +248,61 @@ class RobustISSfCBFQP:
 
     def solve(
         self, obs: CRTKObservation, est: EstimatorOutput, u_nom: ArrayLike,
-        jaw_nom: float, *, K_eff: float | None = None,
-    ) -> CBFCommand:
+        jaw_nom: float, *, K_eff: float | None = None, v_mount: ArrayLike = (0., 0., 0.),
+    ) -> QPResult:
         """Return the optimum or an explicitly marked bounded fallback."""
         start = perf_counter_ns()
-        status, active, slack = "fallback_damped_backoff", True, 0.
+        status, slack = "fallback_damped_backoff", 0.
+        force = strain = nogo = box = False
         h_force = h_strain = h_nogo = 0.
+        k = self.stiffness(est, K_eff)
         jaw = obs.jaw_pos if isfinite(obs.jaw_pos) else 0.
         try:
             with np.errstate(over="raise", invalid="raise", divide="raise"):
                 h_force, h_strain, h_nogo = self.barriers(obs, est)
-                k = self.K_eff if K_eff is None else K_eff
                 if not (0 <= k < inf and isfinite(jaw_nom)):
                     raise ValueError("Invalid stiffness or jaw command")
                 jaw = jaw_nom
+                mount = _vector(v_mount)
                 target = np.empty(4)
-                target[:3], target[3] = _vector(u_nom), 0.
+                target[:3], target[3] = _vector(u_nom) - mount, 0.
                 self._b[_STRAIN] = self.alpha_strain * (
                     self.rest_length_m * h_strain - self.strain_reserve_m)
                 self._A[_FORCE, :3] = k * self.pull_axis
                 self._b[_FORCE] = self.alpha_force * h_force - self.issf_gain * k**2
+                # Move the known drift in each world-frame Lie derivative
+                # to its RHS. The slew box acts directly on the command.
+                self._b[_STRAIN:] -= self._A[_STRAIN:, :3] @ mount
                 if not np.isfinite(self._b).all():
                     raise ArithmeticError("Non-finite barrier rate")
                 try:
                     z, rows = _project(target, self._A, self._b, self._order)
                 except (ArithmeticError, np.linalg.LinAlgError):
-                    u = self._backoff()
+                    u = self._backoff(mount)
+                    slack = max(0., float(self._A[_FORCE, :3] @ u - self._b[_FORCE]))
                 else:
                     # Warm start by enforcing the previous optimum's active rows first.
                     self._order = rows + tuple(i for i in self._order if i not in rows)
-                    u = np.clip(z[:3], -self.v_max, self.v_max)
-                    active = bool(rows)
+                    u = z[:3]
+                    slack = max(0., float(-self._A[_FORCE, 3] * z[3]))
+                    # Include coincident tight barriers even if only one
+                    # was pinned. Neither a box row nor delta >= 0 is a CBF.
+                    tight = np.abs(self._A @ z - self._b) <= 1e-10
+                    force, strain = bool(tight[_FORCE]), bool(tight[_STRAIN])
+                    nogo = bool(tight[_FIRST_FIXTURE:].any())
+                    box = bool(tight[:6].any())
                     status = "optimal"
-                slack = max(0., float(self._A[_FORCE, :3] @ u - self._b[_FORCE]))
         except (ArithmeticError, ValueError, np.linalg.LinAlgError):
             # Invalid inputs or even the hard fixtures and box are incompatible.
             u = np.zeros(3)
-            status, active = "fallback_damped_backoff", True
+            status = "fallback_damped_backoff"
 
-        return CBFCommand(
-            ee_vel_cmd=u, jaw_pos_cmd=jaw, cbf_active=active, slack_used=slack,
+        return QPResult(
+            ee_vel_cmd=u, jaw_pos_cmd=jaw, cbf_active=force or strain or nogo, slack_used=slack,
+            force_barrier_active=force, strain_barrier_active=strain,
+            nogo_barrier_active=nogo, velocity_box_active=box, K_eff=k if 0 <= k < inf else 0.,
+            tension_uncertainty_N=(est.tension_uncertainty_N
+                                   if 0 <= est.tension_uncertainty_N < inf else 0.),
             qp_status=status, solve_time_ms=(perf_counter_ns() - start) * 1e-6,
             h_force=h_force, h_strain=h_strain, h_nogo=h_nogo,
             safety_tier=SafetyTier.NOMINAL, recovery_action=RecoveryAction.TRACK_POLICY,
