@@ -4,10 +4,12 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 import numpy as np
+from PIL import Image
 import pytest
 
 from dvrk_tissue_recovery.bench.harness import (
@@ -168,16 +170,23 @@ def test_demo_cli(tmp_path):
     log = subprocess.check_output([str(cli), "--output", str(output)], text=True,
                                   env={**os.environ, "PYTHONPATH": str(source)})
     for event in ("Friction drop", "Slip detected", "Regrasp", "QP limiting", "Hold recovered",
-                  "0 QP failures"):
+                  "Blackout", "Compliant unload", "Jaw release", "Safe stop latched"):
         assert event in log
+    counts = re.findall(r"(\d+) frames, (\d+) QP failures", log)
+    assert len(counts) == 2 and all(int(failures) == 0 for _, failures in counts)
+    with Image.open(tmp_path / "demo_preview.png") as preview:
+        assert preview.size == (1440, 810)
+        preview.verify()
     probe = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
-        "-show_entries", "stream=codec_name,avg_frame_rate,nb_read_frames,duration",
+        "-show_entries", "stream=codec_name,avg_frame_rate,nb_read_frames,duration,width,height,pix_fmt",
         "-of", "json", str(output)])
     stream, = json.loads(probe)["streams"]
     assert stream["codec_name"] == "h264" and stream["avg_frame_rate"] == "60/1"
-    assert float(stream["duration"]) > 3.
-    assert int(stream["nb_read_frames"]) == 216
+    assert (stream["width"], stream["height"], stream["pix_fmt"]) == (1440, 810, "yuv420p")
+    frames = sum(int(n) for n, _ in counts)
+    assert float(stream["duration"]) == pytest.approx(frames / 60, abs=.00001)
+    assert int(stream["nb_read_frames"]) == frames
 
 
 def test_nominal_tracking_needs_no_retries(policy):
