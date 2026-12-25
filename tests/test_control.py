@@ -1,21 +1,23 @@
 """Controller checks using only the public sensor/estimator contracts."""
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import median
 import subprocess
 import sys
 from time import perf_counter_ns
+from xml.etree import ElementTree
 
 import numpy as np
 import pytest
 
 from dvrk_tissue_recovery import control
+from dvrk_tissue_recovery.assets import SCENE
 from dvrk_tissue_recovery.contracts import (
     CBFCommand, CRTKObservation, EstimatorOutput, RecoveryAction, RegimeEstimate,
     SafetyTier, VisualEdgeObservation,
 )
 from dvrk_tissue_recovery.control import (
-    CylinderFixture, PlaneFixture, RobustISSfCBFQP, SafetySupervisor,
+    CapsuleFixture, CylinderFixture, PlaneFixture, ReleasePhase, RobustISSfCBFQP, SafetySupervisor,
     SphereFixture, StripController,
 )
 
@@ -69,7 +71,8 @@ def test_randomized_qp_latency_and_constraints():
         nominal = rng.uniform(-0.08, 0.08, 3)
         k = rng.uniform(0., 8.) if i % 10 else 0.
         start = perf_counter_ns()
-        cmd = qp.solve(obs, est, nominal, CLOSED, K_eff=k)
+        mount = rng.uniform(-.025, .025, 3)
+        cmd = qp.solve(obs, est, nominal, CLOSED, K_eff=k, v_mount=mount)
         elapsed_ms.append((perf_counter_ns() - start) * 1e-6)
 
         assert cmd.qp_status == "optimal"
@@ -78,15 +81,123 @@ def test_randomized_qp_latency_and_constraints():
                             cmd.h_nogo, cmd.solve_time_ms]).all()
         assert cmd.solve_time_ms > 0 and cmd.slack_used >= 0
         assert np.max(abs(u)) <= qp.v_max
-        axial = qp.pull_axis @ u
+        assert cmd.cbf_active is (cmd.force_barrier_active or cmd.strain_barrier_active
+                                  or cmd.nogo_barrier_active)
+        axial = qp.pull_axis @ (u + mount)
         assert axial <= qp.alpha_strain * qp.rest_length_m * cmd.h_strain + 1e-10
         assert k * axial + qp.issf_gain * k**2 <= qp.alpha_force * cmd.h_force + cmd.slack_used + 1e-10
         for fixture in fixtures:
             h, n = fixture.barrier(pos)
-            assert n @ u >= -qp.alpha_nogo * h - 1e-10
+            assert n @ (u + mount) >= -qp.alpha_nogo * h - 1e-10
 
     print(f"Median over 500 QP calls: {median(elapsed_ms):.4f} ms")
     assert median(elapsed_ms) < 1.
+
+
+def test_box_saturation_alone_never_counts_as_cbf():
+    qp = RobustISSfCBFQP()
+    for sign in (-1., 1.):
+        cmd = qp.solve(observation(), estimate(), [0., sign * .03, 0.], CLOSED,
+                       v_mount=[0., -sign * .025, 0.])
+        assert cmd.qp_status == "optimal" and cmd.velocity_box_active
+        assert cmd.ee_vel_cmd[1] == pytest.approx(sign * qp.v_max)
+        assert not (cmd.cbf_active or cmd.force_barrier_active or cmd.strain_barrier_active
+                    or cmd.nogo_barrier_active)
+
+
+def test_scene_capsule_signed_distance_and_gradient():
+    zone = ElementTree.parse(SCENE).find(".//geom[@name='no_go']")
+    assert zone.get("type") == "capsule"
+    start, end = np.fromstring(zone.get("fromto"), sep=" ").reshape(2, 3)
+    radius = float(zone.get("size"))
+    vessel, = StripController(False).qp.fixtures
+    assert isinstance(vessel, CapsuleFixture)
+    assert vessel.radius_m == radius
+    cylinder = CylinderFixture(start, end - start, radius)
+    for point, nearest in (
+        (start + [.003, -.004, 0.], start),
+        (end + [0., .005, -.002], end),
+        (vessel.center + [.001, 0., .002], (start + end) / 2.),
+        (vessel.center + [.0043, 0., 0.], (start + end) / 2.),
+    ):
+        h, n = vessel.barrier(point)
+        delta = point - nearest
+        assert h == pytest.approx(np.linalg.norm(delta) - radius)
+        np.testing.assert_allclose(n, delta / np.linalg.norm(delta), atol=1e-12)
+        # Outside the segment the infinite cylinder would use a different normal.
+        radial = delta * [1., 0., 1.]
+        gap, normal = cylinder.barrier(point)
+        assert gap == pytest.approx(np.linalg.norm(radial) - radius)
+        np.testing.assert_allclose(normal, radial / np.linalg.norm(radial), atol=1e-12)
+        for fixture in (vessel, cylinder):
+            grad = [(fixture.barrier(point + d)[0] - fixture.barrier(point - d)[0]) / 2e-8
+                    for d in np.eye(3) * 1e-8]
+            np.testing.assert_allclose(fixture.barrier(point)[1], grad, atol=1e-8)
+    h, n = vessel.barrier(start)
+    assert h == pytest.approx(-radius)
+    assert np.linalg.norm(n) == pytest.approx(1.) and n @ (end - start) == pytest.approx(0.)
+
+
+@dataclass(frozen=True)
+class OnlineEstimate(EstimatorOutput):
+    K_hat_N_per_m: float = 0.
+
+
+def test_online_stiffness_and_uncertainty_refresh_on_every_solve():
+    qp = RobustISSfCBFQP(F_max=2.4, alpha_force=12., issf_gain=4.2e-5)
+    base = OnlineEstimate(**vars(estimate(force=2., uncertainty=.15)))
+    for k, delta in [(180., .15), (260., .15), (260., .35), (180., .15)]:
+        est = replace(base, K_hat_N_per_m=k, tension_uncertainty_N=delta)
+        cmd = qp.solve(observation(), est, PULL, CLOSED)
+        assert cmd.qp_status == "optimal" and cmd.force_barrier_active
+        assert cmd.K_eff == k and cmd.tension_uncertainty_N == delta
+        assert cmd.h_force == pytest.approx(qp.F_max - 2. - delta)
+        assert k * (qp.pull_axis @ cmd.ee_vel_cmd) == pytest.approx(
+            qp.alpha_force * cmd.h_force - qp.issf_gain * k**2 + cmd.slack_used)
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("force,strain", [(1.9, .2), (.9, .34)])
+def test_exact_strip_command_certified_on_moving_capsule_cap(monkeypatch, recovery, force, strain):
+    # The cap has nonzero y gradient, so omitting the mount term changes
+    # the fixture constraint. Check the exact vector passed out of the QP.
+    projected = []
+    project = control.cbf_qp._project
+
+    def capture(*args):
+        z, rows = project(*args)
+        projected.append(z[:3].copy())
+        return z, rows
+
+    monkeypatch.setattr(control.cbf_qp, "_project", capture)
+    controller = StripController(recovery)
+    qp = controller.qp
+    action = np.r_[PULL, CLOSED]
+    initial = observation(xyz=(0., .0228, .1146))
+    initial.visual_edge.edge_pos_m[1] = .0225
+    est = OnlineEstimate(**vars(estimate(force=force, uncertainty=.1, strain=strain)))
+    first = controller(initial, replace(est, K_hat_N_per_m=180.), action)
+    obs = observation(.01, xyz=(0., .023, .1146))
+    est = replace(est, K_hat_N_per_m=250., tension_uncertainty_N=.2)
+    cmd = controller(obs, est, action)
+    assert first.K_eff == 180. and cmd.K_eff == est.K_hat_N_per_m
+    assert cmd.h_force == pytest.approx(first.h_force - .1)
+    assert cmd.qp_status == "optimal" and len(projected) == 2
+    np.testing.assert_array_equal(cmd.ee_vel_cmd, projected[-1])
+    assert np.max(abs(cmd.ee_vel_cmd)) <= qp.v_max
+    velocity = cmd.ee_vel_cmd + [0., .02, 0.]
+    axial = qp.pull_axis @ velocity
+    k = est.K_hat_N_per_m
+    force_margin = (qp.alpha_force * (qp.F_max - force - est.tension_uncertainty_N)
+                    - qp.issf_gain * k**2 + cmd.slack_used - k * axial)
+    strain_margin = qp.alpha_strain * (qp.rest_length_m * (qp.eps_max - strain)
+                                       - qp.strain_reserve_m) - axial
+    h, n = qp.fixtures[0].barrier(obs.ee_pose[:3, 3])
+    nogo_margin = n @ velocity + qp.alpha_nogo * (h - qp.nogo_reserve_m)
+    assert min(force_margin, strain_margin, nogo_margin) >= -1e-10
+    assert cmd.nogo_barrier_active and abs(nogo_margin) < 1e-10
+    assert cmd.force_barrier_active == (abs(force_margin) < 1e-10) == (force == 1.9)
+    assert cmd.strain_barrier_active == (abs(strain_margin) < 1e-10) == (strain == .34)
 
 
 def test_tightening_and_exact_soft_force_optimum():
@@ -278,6 +389,58 @@ def test_persistent_violation_and_unrecoverable_fault():
     assert supervisor.step(observation(0.3), estimate(), PULL, CLOSED).auto_resume_locked
 
 
+@pytest.mark.parametrize("trigger", ["blind", "overload", "slip", "vessel"])
+def test_loaded_stop_triggers_guarded_unload_then_latched_freeze(trigger):
+    qp = RobustISSfCBFQP(F_max=2.2, issf_gain=1e-5,
+                         fixtures=[PlaneFixture([1., 0., 0.], 0.)])
+    supervisor = SafetySupervisor(qp, max_retries=0)
+    regime = RegimeEstimate.SLIP if trigger == "slip" else RegimeEstimate.ELASTIC
+    est = estimate(regime, force=2.3 if trigger == "overload" else 1.5)
+    x = -.0002 if trigger == "vessel" else .001
+    t = 0.
+    if trigger in ("blind", "overload"):
+        # Blindness must time out even if the policy never saturates.
+        first = supervisor.step(observation(occluded=trigger == "blind"), est,
+                                np.zeros(3), CLOSED, K_eff=220.)
+        assert not first.auto_resume_locked
+        t = .31 if trigger == "blind" else .11
+    obs = observation(t, (x, 0., 0.), occluded=trigger == "blind")
+    cmd = supervisor.step(obs, est, PULL, CLOSED, K_eff=250., v_mount=(0., .015, 0.))
+    assert cmd.auto_resume_locked and cmd.release_phase is ReleasePhase.SAFE_UNLOAD
+    assert cmd.qp_status == "optimal" and cmd.K_eff == 250.
+    assert len(cmd.qp_samples) == 2 and all(s == "optimal" for s, _ in cmd.qp_samples)
+    assert cmd.ee_vel_cmd[2] > 0. and cmd.ee_vel_cmd[1] == pytest.approx(-.015)
+    assert cmd.ee_vel_cmd[0] >= -qp.alpha_nogo * x - 1e-10
+    assert cmd.jaw_pos_cmd == CLOSED
+    for elapsed, force in [(.05, .24), (.1, 1.5), (1., 2.)]:
+        cmd = supervisor.step(observation(t + elapsed), estimate(force=force),
+                              PULL, CLOSED, v_mount=(0., .015, 0.))
+        assert cmd.auto_resume_locked and cmd.release_phase is ReleasePhase.SAFE_RELEASE_FREEZE
+        np.testing.assert_array_equal(cmd.ee_vel_cmd, np.zeros(3))
+    assert cmd.jaw_pos_cmd == pytest.approx(supervisor.jaw_open_rad)
+    supervisor.operator_reset()
+    assert supervisor.release_phase is None and not supervisor.auto_resume_locked
+
+
+def test_blocked_unload_respects_fixture_until_timeout():
+    vessel = CapsuleFixture([0., -.021, .0043], [0., .021, .0043], .0043)
+    qp = RobustISSfCBFQP(F_max=2.2, fixtures=[vessel], K_eff=200., issf_gain=1e-5)
+    supervisor = SafetySupervisor(qp)
+    loaded = estimate(force=2.)
+    for t in (0., .2, supervisor.unload_timeout_s - .001):
+        cmd = supervisor.step(observation(t, jaw=.14), loaded, PULL, CLOSED,
+                              unrecoverable_fault=t == 0.)
+        assert cmd.release_phase is ReleasePhase.SAFE_UNLOAD and cmd.nogo_barrier_active
+        assert cmd.qp_status == "optimal" and cmd.jaw_pos_cmd == CLOSED
+        np.testing.assert_allclose(cmd.ee_vel_cmd, np.zeros(3), atol=1e-12)
+    timeout = supervisor.unload_timeout_s
+    for t in (timeout, timeout + supervisor.release_time_s):
+        cmd = supervisor.step(observation(t), loaded, PULL, CLOSED)
+        assert cmd.auto_resume_locked and cmd.release_phase is ReleasePhase.SAFE_RELEASE_FREEZE
+        np.testing.assert_array_equal(cmd.ee_vel_cmd, np.zeros(3))
+    assert cmd.jaw_pos_cmd == pytest.approx(supervisor.jaw_open_rad)
+
+
 def test_invalid_sensor_data_stops_and_latches():
     supervisor = SafetySupervisor()
     cmd = supervisor.step(observation(), estimate(strain=np.nan), PULL, CLOSED)
@@ -292,8 +455,8 @@ def test_invalid_sensor_data_stops_and_latches():
 
 def test_strip_controller_ablation():
     obs = observation(xyz=(0., 0., .12))
-    # The upper tension estimate reaches the flap controller's 3.5 N limit.
-    est = estimate(RegimeEstimate.SLIP, force=3.3, uncertainty=.2)
+    # The upper tension estimate reaches the flap controller's 2.4 N limit.
+    est = estimate(RegimeEstimate.SLIP, force=2.2, uncertainty=.2)
     action = np.r_[PULL, CLOSED]
     filtered = StripController(recovery=False)(obs, est, action)
     assert filtered.h_force == pytest.approx(0.)
