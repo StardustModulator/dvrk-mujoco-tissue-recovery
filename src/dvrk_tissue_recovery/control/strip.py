@@ -22,10 +22,11 @@ class StripController:
         self.qp = RobustISSfCBFQP(
             F_max=3.5, K_eff=155., eps_max=.35, strain_reserve_m=.0002,
             alpha_force=3., issf_gain=2e-6,
-            # Exact bed "no_go" capsule in scene.xml plus a separate
-            # tracking reserve for setpoint-to-tip lag.
+            # The capsule can be misregistered by 0.32 mm along world X.
+            # In addition to the nominal rate constraint, project closing
+            # motion through the 100 Hz sample and servo interpolation.
             fixtures=[CapsuleFixture([-.0036, -.021, .1124], [-.0036, .021, .1124], .0043)],
-            nogo_reserve_m=.00035)
+            nogo_reserve_m=.00035, fixture_dt_s=.01, registration_m=(.00032, 0., 0.))
         self.supervisor = (SafetySupervisor(
             self.qp, recovery_time_s=.54, saturation_timeout_s=.20, occlusion_timeout_s=.70,
             regrasp_depth_m=.0014) if recovery else None)

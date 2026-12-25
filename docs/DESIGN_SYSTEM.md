@@ -1,6 +1,6 @@
 # Master UI/UX Design System — Nostalgic Engineering Sketch
 
-**Applies to:** Every web app, interactive dashboard, Canvas/Page, demo video HUD, Matplotlib/scientific plot, benchmark chart, architecture diagram, and README visual built by Shiva Karri & Sylvie.
+**Applies to:** Every web app, interactive dashboard, Canvas/Page, demo video HUD, Matplotlib/scientific plot, benchmark chart, architecture diagram, and README visual in this project.
 
 ---
 

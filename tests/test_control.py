@@ -478,3 +478,15 @@ def test_blind_relief_does_not_mask_stalled_or_measured_overload(force, retreat,
         cmd = supervisor.step(obs, est, PULL, CLOSED)
         assert cmd.h_force < 0. and cmd.ee_vel_cmd[2] > 0.
     assert cmd.auto_resume_locked is stop
+
+
+def test_vessel_lookahead_brakes_inward_drift_before_nominal_reserve():
+    controller = StripController(recovery=False)
+    obs = observation(xyz=(.0011, 0., .1124))  # 0.40 mm nominal side clearance
+    obs.ee_vel[0] = -.005
+    cmd = controller.qp.solve(obs, estimate(), np.zeros(3), CLOSED)
+    assert cmd.qp_status == "optimal" and cmd.nogo_barrier_active
+    # Registration leaves 80 microns, while two ticks of drift consume 100.
+    assert cmd.ee_vel_cmd[0] == pytest.approx(.002)
+    obs.ee_vel[0] *= -1
+    assert not controller.qp.solve(obs, estimate(), np.zeros(3), CLOSED).nogo_barrier_active

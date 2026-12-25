@@ -162,6 +162,11 @@ class RobustISSfCBFQP:
     For the supplied convex distance functions, starting outside a fixture
     and integrating the command for dt <= 1/alpha_nogo keeps the tip outside.
 
+    A positive fixture_dt_s adds a sampled clearance check for a lagging
+    servo. registration_m bounds fixture translation along each world axis.
+    The two-tick drift allowance models tracking lag. h_nogo still reports
+    nominal geometric clearance.
+
     Defaults are simulation parameters for a 36 mm strip pulled downwards.
     Supply K_eff per solve when a changing stiffness estimate is available.
     """
@@ -172,7 +177,8 @@ class RobustISSfCBFQP:
         v_max: float = 0.04, w_slack: float = 1e4, issf_gain: float = 1e-4,
         alpha_force: float = 20., alpha_strain: float = 20., alpha_nogo: float = 20.,
         fixtures: Sequence[Fixture] = (), strain_reserve_m: float = 0.,
-        nogo_reserve_m: float = 0.,
+        nogo_reserve_m: float = 0., fixture_dt_s: float = 0.,
+        registration_m: ArrayLike = (0., 0., 0.),
     ) -> None:
         if not all(0 < x < inf for x in (F_max, eps_max, rest_length_m, v_max,
                                           w_slack, alpha_force, alpha_strain, alpha_nogo)):
@@ -187,6 +193,10 @@ class RobustISSfCBFQP:
             raise ValueError("Invalid tracking reserve")
         self.strain_reserve_m = strain_reserve_m
         self.nogo_reserve_m = nogo_reserve_m
+        self.registration_m = _vector(registration_m).copy()
+        if not 0 <= fixture_dt_s < inf or np.any(self.registration_m < 0):
+            raise ValueError("Invalid fixture sample period or registration bounds")
+        self.fixture_dt_s = fixture_dt_s
         self.issf_gain = issf_gain
         self.fixtures = tuple(fixtures)
 
@@ -216,8 +226,18 @@ class RobustISSfCBFQP:
             if not isfinite(h):
                 raise ValueError("Invalid clearance")
             h_nogo = min(h_nogo, h)
-            self._A[i, :3] = -_vector(normal)
+            normal = _vector(normal)
+            self._A[i, :3] = -normal
             self._b[i] = self.alpha_nogo * (h - self.nogo_reserve_m)
+            if self.fixture_dt_s:
+                # A convex fixture's tangent plane bounds clearance from
+                # below. Budget axis-wise registration error and continued
+                # approach during one sample plus one servo ramp. Require
+                # the next commanded step to stay outside that plane.
+                dt = self.fixture_dt_s
+                closing = max(0., -normal @ _vector(obs.ee_vel[:3]))
+                available = h - abs(normal) @ self.registration_m - 2 * dt * closing
+                self._b[i] = min(self._b[i], available / dt)
         return h_force, h_strain, h_nogo
 
     def stiffness(self, est: EstimatorOutput, override: float | None) -> float:

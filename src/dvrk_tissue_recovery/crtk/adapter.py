@@ -170,7 +170,9 @@ class CRTKJaw:
 class CRTKArm:
     """SI units, world-frame tool kinematics and one latched motor sample.
 
-    Measured values are copies. Pass extra=False to omit the timestamp.
+    Measurements default to extra=True and append simulation time in seconds.
+    With extra=False, measured_js returns (position, velocity, effort) and
+    other measured_* calls return just the array. All arrays are copies.
     Arm and jaw moves run independently and are preempted per channel.
     """
 

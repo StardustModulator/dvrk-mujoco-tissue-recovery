@@ -100,6 +100,7 @@ def _trial(policy, safe, monkeypatch):
         env.close()
 
 
+@pytest.mark.slow
 def test_two_phase_release_reduces_peak_tissue_recoil(monkeypatch):
     policy = ActionChunkedBC().fit(scripted_demos())
     loaded, naive = _trial(policy, False, monkeypatch)

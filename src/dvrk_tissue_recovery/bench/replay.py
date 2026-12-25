@@ -11,6 +11,7 @@ from ..sim import GroundTruthEvaluator
 from ..sim.scene import build
 from .demo import Telemetry
 from .harness import run_episode
+from .ink import KEEP_OUT_RGBA
 from .integration import DEMO_FAULT, TissueEnvironment, controller_factory, estimator_factory
 from .policy import ActionChunkedBC, scripted_demos
 
@@ -158,7 +159,7 @@ class Cameras:
         self.options.sitegroup[:] = 0
         m.tex_data.reshape(-1, 3)[:] = (252, 249, 242)  # studio skybox
         m.flex_rgba[0] = (1., .63, .56, 1.)
-        m.geom("no_go").rgba[:] = (.08, .93, .99, .31)
+        m.geom("no_go").rgba[:] = KEEP_OUT_RGBA
         m.vis.headlight.ambient[:] = .26
         m.vis.headlight.diffuse[:] = .17
         m.vis.headlight.specular[:] = .34

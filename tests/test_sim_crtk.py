@@ -184,6 +184,7 @@ def _pull(env, stroke, *, release=False):
     return np.array(samples).T
 
 
+@pytest.mark.slow
 def test_plastic_deformation_then_reset_and_offscreen_render():
     env = DVRKTissueEnv(oracle=True)
     try:
@@ -204,6 +205,7 @@ def test_plastic_deformation_then_reset_and_offscreen_render():
         env.close()
 
 
+@pytest.mark.slow
 def test_friction_reversal_and_raw_effort_residual():
     env = DVRKTissueEnv(seed=0)
     drives = env.model.jnt_dofadr[env.model.actuator_trnid[:, 0]]
@@ -263,6 +265,7 @@ def test_faults_replay_and_restore():
     assert env.data.joint("mount_y").qpos[0] == env.data.joint("mount_y").qvel[0] == 0.
 
 
+@pytest.mark.slow
 def test_wet_slip_detaches_closed_grasp():
     env = DVRKTissueEnv(fault_spec=FaultSpec(wet_slip=True, wet_slip_time_s=.55))
     _, force, stretch = _pull(env, .0132)
@@ -435,6 +438,7 @@ def test_contact_only_newton_hold_and_naive_violation(mode):
     assert result["min_clearance_mm"] < 0 < result["samples"]["pinch"]["clearance_mm"]
 
 
+@pytest.mark.slow
 def test_cbf_completes_pull_past_vessel():
     from dvrk_tissue_recovery.bench.gate0 import check_steering
 
