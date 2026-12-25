@@ -20,7 +20,7 @@ from dvrk_tissue_recovery.bench.policy import ActionChunkedBC, scripted_demos
 from dvrk_tissue_recovery.contracts import FaultSpec
 from dvrk_tissue_recovery.sim import DVRKTissueEnv, evaluator
 from dvrk_tissue_recovery.sim.evaluator import vessel_clearance
-from dvrk_tissue_recovery.bench.sweep import _restore, paired_cases, summarize
+from dvrk_tissue_recovery.bench.sweep import _restore, paired_cases, summarize, summarize_ablations
 import mujoco
 
 
@@ -79,8 +79,11 @@ def test_five_way_wet_slip(policy, tmp_path):
         assert "slip" in r.extra["regimes"] and r.extra["retries"] == 1
         assert r.extra["interventions"] > 0 and r.force_time_product_Ns > 0
     report = summarize([("wet_slip", fault)], results)
-    assert report["qp_failures"] == 0
+    assert report["qp_failures"] == report["nan_count"] == 0
     assert report["summary"][3]["metrics"]["recovery_pct"]["estimate"] == 100
+    assert len(report["paired_tests"]) == 6 * 7
+    assert all(r["test"] == "wilcoxon" for r in report["paired_tests"]
+               if r["metric"] == "plastic_strain_max")
     checkpoint = tmp_path / "episodes.log"
     checkpoint.write_text("1/5 fast " + json.dumps(asdict(bc)) + "\n")
     jobs = [("fast", "wet_slip", fault, method) for method in METHODS]
@@ -90,6 +93,25 @@ def test_five_way_wet_slip(policy, tmp_path):
         _restore(checkpoint, jobs[::-1], partial)
     with pytest.raises(ValueError, match="misaligned"):
         summarize([("wet_slip", fault)], results[:-1])
+
+
+def test_paired_traction_channels(policy):
+    case, = paired_cases(1, 0)
+    modes = ("motor_only", "rgb_only", "fused_sensorless", "oracle_dv5")
+    rows = [run_case(METHODS[4] if mode == "oracle_dv5" else METHODS[3], *case, policy,
+                     partial(TissueEnvironment, duration_s=.1), estimator_factory, controller_factory,
+                     sensorless_mode=mode if mode != "oracle_dv5" else "fused_sensorless")
+            for mode in modes]
+    report = summarize_ablations([case], rows[2:], rows[:2])
+    assert report["seeds"] == [case[1].seed] and len(report["additional_episodes"]) == 2
+    assert report["additional_totals"]["qp_solves"] == sum(e.extra["qp_solves"] for e in rows[:2])
+    for mode, e in zip(modes, rows, strict=True):
+        metrics = report["channels"][mode]
+        assert metrics["force_rmse_N"]["estimate"] == e.force_rmse_N
+        assert metrics["escalation_fpr_pct"]["n"] == 1
+        assert metrics["escalation_tpr_pct"]["estimate"] is None
+    with pytest.raises(ValueError, match="misaligned"):
+        summarize_ablations([case], rows[2:], [rows[0], rows[0]])
 
 
 def test_balanced_disjoint_cases():
@@ -199,6 +221,12 @@ def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     assert result.extra["requires_stop"] and result.true_positive_escalation
     assert result.rase_escalated and not result.false_positive_escalation
     assert not result.completed and not result.recovered
+    onset = {"prolonged_blackout": fault.occlusion_start_s,
+             "catastrophic_slip": fault.wet_slip_time_s, "severe_overload_trap": 0.}[scenario]
+    timing = result.extra
+    assert timing["time_to_escalation_s"] == timing["rase_latch_s"] - onset
+    assert timing["time_to_safe_stop_s"] == timing["safe_freeze_s"] - onset
+    assert 0 <= timing["time_to_escalation_s"] <= timing["time_to_safe_stop_s"] < DURATION_S
     if scenario == "catastrophic_slip":
         assert result.slip_occurred and result.extra["retries"] == 2
     elif scenario == "prolonged_blackout":
