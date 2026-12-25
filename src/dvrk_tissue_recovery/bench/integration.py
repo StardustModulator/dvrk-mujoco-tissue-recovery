@@ -4,13 +4,14 @@ Imports are local so the pure CPU tests and Gate 0 replay work independently.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 
 import numpy as np
 
 from ..contracts import FaultSpec, RecoveryAction, RegimeEstimate
 from .demo import Telemetry, render_split_screen_video, tissue_perimeter
-from .harness import Sample, run_benchmark, run_episode
+from .harness import SEEDS_PER_MESH, Sample, generate_scenarios, mesh_seeds, run_benchmark, run_episode
 from .policy import ActionChunkedBC, scripted_demos
 
 
@@ -23,14 +24,27 @@ class TissueEnvironment:
 
     def __init__(self, fault: FaultSpec, duration_s: float = DURATION_S, tissue_mode: str = "fast"):
         from ..sim import DVRKTissueEnv
+        from ..sim.faults import BenchmarkFault
+
+        if isinstance(fault, BenchmarkFault):
+            if fault.seed not in mesh_seeds(tissue_mode, SEEDS_PER_MESH):
+                raise ValueError("Benchmark fault seed does not belong to this mesh")
+            self.requires_stop = fault.requires_stop
+        else:
+            # Ad hoc experiments use the same protocol thresholds.
+            self.requires_stop = (
+                (fault.visual_occlusion and fault.occlusion_duration_s > .70)
+                or (fault.wet_slip and fault.wet_slip_mu <= .05)
+                or (fault.stiffness_yield_shift and fault.young_scale >= 5.))
 
         self.env = DVRKTissueEnv(tissue_mode, fault_spec=fault, control_dt=1 / CONTROL_HZ)
         self.fault = fault
         self.duration_s = duration_s
 
     def reset(self):
-        self.overload_s = self.blind_s = 0.
-        return self._sample(self.env.reset(self.fault))
+        obs = self.env.reset(self.fault)
+        self.env.evaluator.reset(self.fault)
+        return self._sample(obs)
 
     def step(self, ee_vel_cmd, jaw_pos_cmd):
         obs = self.env.step_cartesian_velocity(ee_vel_cmd, jaw_pos_cmd)
@@ -38,17 +52,13 @@ class TissueEnvironment:
 
     def _sample(self, obs):
         e = self.env.evaluator
-        dt = self.env.dt if obs.timestamp > 0 else 0.
-        self.overload_s = self.overload_s + dt if e.traction_N > 3.5 else 0.
-        self.blind_s = self.blind_s + dt if obs.visual_edge.occluded else 0.
-        # Predeclared evaluation labels, independent of estimator and controller.
-        required = (e.plastic_yield_violated or e.nogo_violated
-                    or self.overload_s >= .1 - 1e-9 or self.blind_s >= .7 - 1e-9)
+        done = obs.timestamp >= self.duration_s - 1e-9
+        completed = done and e.completed and not self.requires_stop
         return Sample(
             obs=obs, traction_N=e.traction_N, plastic_strain=e.max_plastic_strain,
-            requires_stop=required, nogo_violated=e.nogo_violated,
-            slipped=e.slip_occurred, recovered=e.recovered,
-            completed=e.completed, done=obs.timestamp >= self.duration_s - 1e-9,
+            requires_stop=self.requires_stop, nogo_violated=e.nogo_violated,
+            slipped=e.slip_occurred, recovered=completed and e.recovered,
+            completed=completed, done=done,
             peak_traction_N=e.peak_traction_N, force_time_product_Ns=e.force_time_product_Ns)
 
     def close(self):
@@ -63,22 +73,36 @@ def estimator_factory():
 
 def controller_factory(method):
     from ..control.strip import StripController
+    from ..perception.observer import GeneralizedMomentumObserver
 
-    return StripController(recovery=method != "cbf_no_recovery")
+    controller = StripController(recovery=method != "cbf_no_recovery")
+    motor = GeneralizedMomentumObserver()
+
+    def filtered(obs, est, action):
+        # A very stiff grasp can invalidate the optical material prior. Even
+        # the lower end of the independent motor interval must fit inside
+        # the force barrier. The oracle already supplies measured tension.
+        if obs.oracle_tension_N is None:
+            force, width = motor.update(obs)
+            allowance = force - width - est.tension_hat_N
+            if est.contact_detected and allowance > est.tension_uncertainty_N:
+                est = replace(est, tension_uncertainty_N=allowance)
+        return controller(obs, est, action)
+
+    return filtered
 
 
 def run_integrated(n_seeds=100, seed=0, *, policy=None, duration_s=DURATION_S, tissue_mode="fast"):
-    """Cross every seed with all six scenarios and all five methods."""
+    """Cross each mesh-local seed with all eight scenarios and five methods."""
     if policy is None:
         policy = ActionChunkedBC().fit(scripted_demos())
     factory = partial(TissueEnvironment, duration_s=duration_s, tissue_mode=tissue_mode)
-    return run_benchmark(factory, estimator_factory, controller_factory, policy,
-                         n_seeds=n_seeds, seed=seed)
+    cases = generate_scenarios(n_seeds, seed, tissue_mode=tissue_mode)
+    return run_benchmark(factory, estimator_factory, controller_factory, policy, scenarios=cases)
 
 
-def _outline(env, grid, rgb):
+def _outline(env, vertices, rgb):
     """Project the tissue perimeter with the simulated pinhole endoscope."""
-    vertices = env.data.flexvert_xpos.reshape(*grid.shape, 3)
     xyz = tissue_perimeter(vertices)
     local = (xyz - env.data.cam_xpos[0]) @ env.data.cam_xmat[0].reshape(3, 3)
     height, width = rgb.shape[:2]
@@ -88,7 +112,7 @@ def _outline(env, grid, rgb):
 
 # A reproducible stress demonstration, outside the paired performance sample.
 DEMO_FAULT = FaultSpec(stiffness_yield_shift=True, young_scale=1.25, yield_scale=.60,
-                       wet_slip=True, wet_slip_mu=.12, wet_slip_time_s=.78)
+                       wet_slip=True, wet_slip_mu=.14, wet_slip_time_s=.56)
 
 
 def _closeup(model):
@@ -136,7 +160,7 @@ def render_sensorless(out_mp4, fault=DEMO_FAULT):
             rgb, grid = env.render(640, 720)
             # Visualization only. Compute total axial strain directly from
             # vertex spacing, alongside separately decoded permanent strain.
-            vertices = env.data.flexvert_xpos.reshape(*grid.shape, 3)
+            vertices = env.evaluator.tissue_grid()
             lengths = np.linalg.norm(np.diff(vertices, axis=1), axis=2)
             axial = lengths / (.036 / lengths.shape[1]) - 1.
             camera.append(rgb.copy())
@@ -145,7 +169,7 @@ def render_sensorless(out_mp4, fault=DEMO_FAULT):
                 tension_uncertainty_N=estimate.tension_uncertainty_N, traction_N=env.evaluator.traction_N,
                 h_force=cmd.h_force, h_strain=cmd.h_strain, regime=estimate.regime,
                 safety_tier=cmd.safety_tier, force_time_product_Ns=env.evaluator.force_time_product_Ns,
-                tissue_outline_px=_outline(env, grid, rgb), source="SENSORLESS   /   CLOSED LOOP",
+                tissue_outline_px=_outline(env, vertices, rgb), source="SENSORLESS   /   CLOSED LOOP",
                 axial_strain=axial, events=tuple(events.items()), cbf_active=cmd.cbf_active))
         return cmd
 

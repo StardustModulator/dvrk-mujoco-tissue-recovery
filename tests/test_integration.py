@@ -1,6 +1,7 @@
 """Closed-loop checks on the real plant, including independent scoring and encoding."""
 from dataclasses import asdict, replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,13 +9,16 @@ import sys
 import numpy as np
 import pytest
 
-from dvrk_tissue_recovery.bench.harness import METHODS, SCENARIOS, generate_scenarios, run_episode
+from dvrk_tissue_recovery.bench.harness import (
+    METHODS, SCENARIOS, UNRECOVERABLE, generate_scenarios, run_episode,
+)
 from dvrk_tissue_recovery.bench.integration import (
     DURATION_S, TissueEnvironment, controller_factory, estimator_factory,
 )
 from dvrk_tissue_recovery.bench.policy import ActionChunkedBC, scripted_demos
 from dvrk_tissue_recovery.contracts import FaultSpec
-from dvrk_tissue_recovery.sim import DVRKTissueEnv
+from dvrk_tissue_recovery.sim import DVRKTissueEnv, evaluator
+from dvrk_tissue_recovery.sim.evaluator import vessel_clearance
 from dvrk_tissue_recovery.bench.sweep import _restore, paired_cases, summarize
 import mujoco
 
@@ -56,8 +60,9 @@ def test_five_way_wet_slip(policy, tmp_path):
     assert all(0. < r.force_rmse_N < .1 for r in results[:-1])
     assert .005 < full.force_rmse_N < .1 and oracle.force_rmse_N == 0.
     assert not bc.completed and rewind.extra["rewinds"] > 0
-    assert bc.nogo_violated and rewind.nogo_violated
-    # The filter can complete a 5 mm hold before the wet grasp escapes.
+    assert policy.rewind_threshold > 0.
+    assert all(not r.extra["requires_stop"] for r in results)
+    assert not filtered.completed and filtered.extra["interventions"] > 0
     assert not filtered.recovered and filtered.extra["retries"] == 0
     for r in (filtered, full, oracle):
         assert r.extra["qp_solves"] >= r.steps and r.median_qp_ms > 0
@@ -81,10 +86,18 @@ def test_five_way_wet_slip(policy, tmp_path):
 
 
 def test_balanced_disjoint_cases():
-    cases = list(paired_cases(102, 1000))
-    assert [name for name, _ in cases] == list(SCENARIOS) * 17
-    assert [s.seed for _, s in cases] == list(range(1000, 1102))
+    cases = list(paired_cases(104, 1000))
+    assert [name for name, _ in cases] == list(SCENARIOS) * 13
+    assert [s.seed for _, s in cases] == list(range(1000, 1104))
     assert cases[:24] == list(paired_cases(24, 1000))
+    hires = list(paired_cases(24, 5000, tissue_mode="hires"))
+    fast_seeds, hires_seeds = ([s.seed for _, s in pairs] for pairs in (cases, hires))
+    assert set(fast_seeds).isdisjoint(set(hires_seeds))
+    assert hires_seeds == list(range(5000, 5024))
+    with pytest.raises(ValueError, match="mesh"):
+        TissueEnvironment(cases[0][1], tissue_mode="hires")
+    with pytest.raises(ValueError, match="mesh"):
+        TissueEnvironment(hires[0][1], tissue_mode="fast")
 
 
 def test_moving_mount_velocity_and_masked_landmarks():
@@ -121,7 +134,10 @@ def test_visual_outage_and_latched_stop(policy, duration, stop):
 def test_demo_cli(tmp_path):
     output = tmp_path / "closed-loop.mp4"
     cli = Path(sys.executable).with_name("dvrk-demo")
-    log = subprocess.check_output([str(cli), "--output", str(output)], text=True)
+    # The shared venv may have an editable installation in another worktree.
+    source = Path(__file__).resolve().parents[1] / "src"
+    log = subprocess.check_output([str(cli), "--output", str(output)], text=True,
+                                  env={**os.environ, "PYTHONPATH": str(source)})
     for event in ("Friction drop", "Slip detected", "Regrasp", "QP limiting", "Hold recovered",
                   "0 QP failures"):
         assert event in log
@@ -164,5 +180,135 @@ def test_strip_fusion_responds_to_motor_jaw_and_visual_channels():
         local = replace(obs.visual_edge, local_strain=.61)
         warning = estimator_factory()(replace(obs, visual_edge=local))
         assert warning.regime.value == "yield_onset"
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("scenario", UNRECOVERABLE)
+@pytest.mark.parametrize("method", METHODS[3:])
+def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
+    fault = dict(generate_scenarios(1))[scenario]
+    result = episode(method, scenario, fault, policy)
+    assert result.extra["requires_stop"] and result.true_positive_escalation
+    assert result.rase_escalated and not result.false_positive_escalation
+    assert not result.completed and not result.recovered
+    if scenario == "catastrophic_slip":
+        assert result.slip_occurred and result.extra["retries"] == 2
+    elif scenario == "prolonged_blackout":
+        assert "occluded" in result.extra["regimes"]
+    else:
+        assert result.peak_traction_N > 3.
+
+
+def test_material_and_vessel_faults_are_physical_and_reset():
+    env = DVRKTissueEnv()
+    try:
+        faults = dict(generate_scenarios(1))
+        model, e = env.model, env.evaluator
+        dry = model.flex_stiffness.copy(), model.flex_yield.copy(), model.flex_friction.copy()
+        center, clearance = e.nogo_center_m.copy(), e.clearance_m
+        vessel = faults["vessel_encroachment"]
+        env.reset(vessel)
+        np.testing.assert_allclose(e.nogo_center_m, center + [vessel.vessel_shift_m, 0., 0.])
+        assert 0. < e.clearance_m < clearance
+        for name in ("ood_stiffness_yield", "severe_overload_trap"):
+            f = faults[name]
+            env.reset(f)
+            np.testing.assert_allclose(e.nogo_center_m, center)
+            np.testing.assert_allclose(model.flex_stiffness, dry[0] * f.young_scale)
+            np.testing.assert_allclose(model.flex_yield, dry[1] * f.yield_scale)
+            assert model.flex_friction[0, 0] == dry[2][0, 0] * f.grip_scale
+        env.reset(FaultSpec())
+        np.testing.assert_array_equal(model.flex_stiffness, dry[0])
+        np.testing.assert_array_equal(model.flex_yield, dry[1])
+        np.testing.assert_array_equal(model.flex_friction, dry[2])
+    finally:
+        env.close()
+
+
+def test_exact_compiled_vessel_side_caps_and_rim():
+    env = DVRKTissueEnv()
+    try:
+        model, data = env.model, env.data
+        zone = model.geom("no_go").id
+        tip = env.arm.measured_cp(False)[:3, 3]
+        r, length = model.geom_size[zone, :2]
+        # scene.xml aligns the capsule axis with world Y.
+        data.geom_xpos[zone] = tip - [r - .0002, 0., 0.]
+        assert vessel_clearance(model, data, zone) == pytest.approx(-.0002)
+        data.geom_xpos[zone] = tip - [0., length + r + .001, 0.]
+        assert vessel_clearance(model, data, zone) == pytest.approx(.001)
+        model.geom_type[zone] = mujoco.mjtGeom.mjGEOM_CYLINDER
+        assert vessel_clearance(model, data, zone) == pytest.approx(r + .001)
+        data.geom_xpos[zone] = tip - [r + .003, length + .004, 0.]
+        assert vessel_clearance(model, data, zone) == pytest.approx(.005)
+    finally:
+        env.close()
+
+
+def test_hold_is_terminal_and_resets_after_outage_overload_and_release(monkeypatch):
+    fault = FaultSpec(visual_occlusion=True, occlusion_start_s=1., occlusion_duration_s=.25)
+    adapter = TissueEnvironment(fault, duration_s=2.)
+    try:
+        adapter.reset()
+        e = adapter.env.evaluator
+        for i in range(149):
+            sample = adapter.step([0., 0., -.01 if 5 <= i < 58 else 0.], .038)
+            assert not sample.completed
+        assert e.grasped and e.stretch_m > .005 and not e.completed
+        adapter.step(np.zeros(3), .038)
+        assert e.completed  # 250 ms since the blackout ended
+        with monkeypatch.context() as patch:
+            patch.setattr(evaluator, "pad_forces", lambda *args: (3.51, [1., 1.], None, None))
+            adapter.step(np.zeros(3), .038)
+            assert not e.completed
+        for _ in range(24):
+            adapter.step(np.zeros(3), .038)
+        assert not e.completed
+        adapter.step(np.zeros(3), .038)
+        assert e.completed
+        for _ in range(24):
+            sample = adapter.step(np.zeros(3), .24)
+        assert sample.done and not sample.completed and not e.completed
+    finally:
+        adapter.close()
+
+
+def test_late_slip_cancels_a_qualifying_hold():
+    env = DVRKTissueEnv(fault_spec=FaultSpec(wet_slip=True, wet_slip_time_s=1., wet_slip_mu=.02))
+    try:
+        e = env.evaluator
+        for i in range(99):
+            env.step_cartesian_velocity([0., 0., -.01 if 5 <= i < 58 else 0.], .038)
+        assert e.completed and not e.slip_occurred
+        for _ in range(25):
+            env.step_cartesian_velocity(np.zeros(3), .038)
+        assert e.slip_occurred and not e.completed and not e.recovered
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("violation", ["yield", "no_go"])
+def test_one_physics_step_of_damage_disqualifies_the_final_hold(monkeypatch, violation):
+    env = DVRKTissueEnv()
+    try:
+        e = env.evaluator
+        for i in range(100):
+            env.step_cartesian_velocity([0., 0., -.01 if 5 <= i < 58 else 0.], .038)
+            if i == 84:
+                assert e.grasped and e.stretch_m >= .005 and not e.completed
+        assert e.completed
+        with monkeypatch.context() as patch:
+            if violation == "yield":
+                patch.setattr(type(e), "plastic_max", property(lambda self: .00101))
+            else:
+                patch.setattr(e, "_clearance", lambda: -.00001)
+            e.update(closing=True, dt=env.physics_dt)
+        for _ in range(30):
+            env.step_cartesian_velocity(np.zeros(3), .038)
+        assert e.grasped and e.stretch_m >= .005 and e.clearance_m > 0. and e.plastic_max == 0.
+        assert e.plastic_yield_violated == (violation == "yield")
+        assert e.nogo_violated == (violation == "no_go")
+        assert not e.completed and not e.recovered
     finally:
         env.close()

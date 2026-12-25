@@ -1,13 +1,22 @@
 """Deterministic, episode-local plant and endoscope faults."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import cos, isfinite, pi, sin
 
 import numpy as np
 
 from ..contracts import FaultSpec, VisualEdgeObservation
 from .kinematics import MOUNT
+
+
+@dataclass(frozen=True)
+class BenchmarkFault(FaultSpec):
+    """Predeclared protocol metadata and plant changes, never observations."""
+
+    requires_stop: bool = False
+    vessel_shift_m: float = 0.
+    grip_scale: float = 1.
 
 
 class FaultInjector:
@@ -21,6 +30,10 @@ class FaultInjector:
         self._stretch = model.flex_stiffness.copy()
         self._bend = model.flex_bending.copy()
         self._yield = model.flex_yield.copy()
+        # Keep the visible vascular tree registered with its exclusion zone.
+        self._vessel = np.flatnonzero(model.geom_matid == model.material("vessel").id)
+        self._vessel = np.append(self._vessel, model.geom("no_go").id)
+        self._vessel_x = model.geom_pos[self._vessel, 0].copy()
         self.reset(spec)
 
     def reset(self, spec: FaultSpec) -> None:
@@ -31,15 +44,22 @@ class FaultInjector:
             raise ValueError("Wet friction must be between zero and dry friction")
         young = spec.young_scale if spec.stiffness_yield_shift else 1.
         yield_scale = spec.yield_scale if spec.stiffness_yield_shift else 1.
-        if not all(isfinite(x) and x > 0 for x in (young, yield_scale)):
+        grip = getattr(spec, "grip_scale", 1.)
+        shift = getattr(spec, "vessel_shift_m", 0.)
+        if not isfinite(shift):
+            raise ValueError("Expected a finite vessel displacement")
+        if not all(isfinite(x) and x > 0 for x in (young, yield_scale, grip)):
             raise ValueError("Material scales must be positive and finite")
 
         self.spec = spec
         self._visible = None
         self._wet = False
         m = self._model
-        m.flex_friction[0, 0] = self._mu
-        m.geom_friction[self._pads, 0] = self._pad_mu
+        m.geom_pos[self._vessel, 0] = self._vessel_x + shift
+        # High-friction sticking is a proxy for an adherent bite. The jaws
+        # remain free to release, with no weld or artificial grasp constraint.
+        m.flex_friction[0, 0] = self._mu * grip
+        m.geom_friction[self._pads, 0] = self._pad_mu * grip
         # Both compiled elastic tensors are linear in Young's modulus.
         m.flex_stiffness[:] = self._stretch * young
         m.flex_bending[:] = self._bend * young

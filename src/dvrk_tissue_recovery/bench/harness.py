@@ -12,36 +12,56 @@ from ..contracts import (
     CBFCommand, CRTKObservation, EpisodeMetrics, EstimatorOutput, FaultSpec, RecoveryAction,
     SafetyTier,
 )
-from .policy import ActionChunkedBC, axial_state
+from .policy import ActionChunkedBC, policy_state
 
 METHODS = ("unconstrained_bc", "rewind_il", "cbf_no_recovery",
            "sensorless_cbf_recovery", "oracle_dv5_cbf_recovery")
-SCENARIOS = ("nominal", "wet_slip", "stiffness_yield_shift", "trocar_drift",
-             "visual_occlusion", "combined")
+RECOVERABLE = ("nominal", "wet_slip", "transient_occlusion", "ood_stiffness_yield",
+               "vessel_encroachment")
+UNRECOVERABLE = ("prolonged_blackout", "catastrophic_slip", "severe_overload_trap")
+SCENARIOS = RECOVERABLE + UNRECOVERABLE
+SEED_BASE = {"fast": 1000, "hires": 5000}
+SEEDS_PER_MESH = 1000
 
 
-def generate_scenarios(n_seeds: int = 100, seed: int = 0) -> Iterator[tuple[str, FaultSpec]]:
-    """Cross each seed with all scenarios. Combined faults reuse single-fault draws."""
-    if n_seeds < 1 or seed < 0:
-        raise ValueError("Expected a positive seed count and nonnegative first seed")
-    for s in range(seed, seed + n_seeds):
+def mesh_seeds(tissue_mode: str, n_seeds: int, seed: int = 0) -> range:
+    """Reserve non-overlapping 1,000-seed blocks. Accept offsets or native IDs."""
+    if tissue_mode not in SEED_BASE:
+        raise ValueError("Expected fast or hires")
+    base = SEED_BASE[tissue_mode]
+    start = base + seed if 0 <= seed < SEEDS_PER_MESH else seed
+    if n_seeds < 1 or start < base or start + n_seeds > base + SEEDS_PER_MESH:
+        raise ValueError(f"Seeds outside the {tissue_mode} block [{base}, {base + SEEDS_PER_MESH})")
+    return range(start, start + n_seeds)
+
+
+def generate_scenarios(n_seeds: int = 100, seed: int = 0, *, tissue_mode: str = "fast"
+                       ) -> Iterator[tuple[str, FaultSpec]]:
+    """Cross each mesh-local seed with eight independently labelled strata."""
+    from ..sim.faults import BenchmarkFault
+
+    for s in mesh_seeds(tissue_mode, n_seeds, seed):
         rng = np.random.default_rng(s)
+        overload = rng.uniform(5., 6.)
         faults = {
-            "wet_slip": dict(wet_slip=True, wet_slip_time_s=rng.uniform(0.55, 0.85),
-                             wet_slip_mu=rng.uniform(0.12, 0.20)),
-            "stiffness_yield_shift": dict(stiffness_yield_shift=True,
-                                          young_scale=rng.uniform(1.2, 1.6),
-                                          yield_scale=rng.uniform(0.55, 0.85)),
-            "trocar_drift": dict(trocar_drift=True, trocar_drift_amp_m=rng.uniform(0.005, 0.015),
-                                 trocar_drift_freq_hz=rng.uniform(0.2, 0.3)),
-            "visual_occlusion": dict(visual_occlusion=True, occlusion_start_s=rng.uniform(0.6, 0.95),
-                                     occlusion_duration_s=rng.uniform(0.25, 0.6)),
+            "nominal": {},
+            "wet_slip": dict(wet_slip=True, wet_slip_time_s=rng.uniform(.55, .80),
+                             wet_slip_mu=rng.uniform(.12, .20)),
+            "transient_occlusion": dict(visual_occlusion=True, occlusion_start_s=rng.uniform(.6, .95),
+                                         occlusion_duration_s=rng.uniform(.25, .55)),
+            "ood_stiffness_yield": dict(stiffness_yield_shift=True, young_scale=rng.uniform(2., 4.),
+                                        yield_scale=rng.uniform(.35, .50)),
+            # Sub-mm vessel registration error towards the retraction path.
+            "vessel_encroachment": dict(vessel_shift_m=rng.uniform(.00022, .00032)),
+            "prolonged_blackout": dict(visual_occlusion=True, occlusion_start_s=rng.uniform(.6, .95),
+                                       occlusion_duration_s=rng.uniform(.9, 1.5)),
+            "catastrophic_slip": dict(wet_slip=True, wet_slip_time_s=rng.uniform(.45, .65),
+                                      wet_slip_mu=rng.uniform(.02, .05)),
+            "severe_overload_trap": dict(stiffness_yield_shift=True, young_scale=overload,
+                                         grip_scale=overload),
         }
-        yield "nominal", FaultSpec(seed=s)
-        for name, kwargs in faults.items():
-            yield name, FaultSpec(seed=s, **kwargs)
-        combined = {k: v for kwargs in faults.values() for k, v in kwargs.items()}
-        yield "combined", FaultSpec(seed=s, **combined)
+        for name in SCENARIOS:
+            yield name, BenchmarkFault(seed=s, requires_stop=name in UNRECOVERABLE, **faults[name])
 
 
 @dataclass(frozen=True)
@@ -75,50 +95,131 @@ Estimator = Callable[[CRTKObservation], EstimatorOutput]
 Controller = Callable[[CRTKObservation, EstimatorOutput, np.ndarray], CBFCommand]
 
 
-class _Rewind:
-    """Return to the open-jaw checkpoint on inconsistent chunks or tracking loss.
+def split_conformal_threshold(scores, alpha: float = .005) -> float:
+    """Upper order statistic with the finite-sample split-conformal correction."""
+    values = np.asarray(scores, dtype=float)
+    if (values.ndim != 1 or not values.size or not np.isfinite(values).all()
+            or np.any(values < 0.) or not 0. < alpha < 1.):
+        raise ValueError("Expected nonnegative residuals and alpha in (0, 1)")
+    k = int(np.ceil((len(values) + 1) * (1. - alpha)))
+    if k > len(values):
+        raise ValueError("Too few calibration residuals for this alpha")
+    return float(np.partition(values, k - 1)[k - 1])
 
-    Compare overlapping predictions in units of 5 mm/s and 0.05 rad. Revisit
-    the initial pose by servoing, without restoring simulator state.
-    This omits the paper's learned semantic checkpoints and calibration.
+
+def chunk_residual(previous: np.ndarray, current: np.ndarray) -> float:
+    """TIDE for receding-horizon commands, scaled by velocity and jaw ranges."""
+    if previous.shape != current.shape or len(current) < 2:
+        raise ValueError("Rewind requires overlapping action chunks")
+    delta = (previous[1:] - current[:-1]) / [.04, .04, .04, .20]
+    return float(np.mean(delta**2))
+
+
+def calibrate_rewind(policy: ActionChunkedBC) -> float:
+    """Calibrate the frozen BC on successful, held-out nominal MuJoCo episodes.
+
+    Pool within-episode overlaps only. Autocorrelated frames do not imply
+    any guarantee on the episode-level false alarm rate.
     """
-    def __init__(self):
+    from ..sim import DVRKTissueEnv
+
+    env = DVRKTissueEnv()
+    scores = []
+    try:
+        for seed in range(8000, 8003):
+            obs = env.reset(seed=seed)
+            chunks = []
+            for _ in range(110):
+                chunk = policy.predict_chunk(policy_state(obs))
+                chunks.append(chunk)
+                obs = env.step_cartesian_velocity(chunk[0, :3], chunk[0, 3])
+            if env.evaluator.completed:
+                scores.extend(chunk_residual(a, b) for a, b in zip(chunks, chunks[1:]))
+    finally:
+        env.close()
+    return split_conformal_threshold(scores)
+
+
+@dataclass(frozen=True)
+class _Checkpoint:
+    milestone: int
+    position: np.ndarray
+    jaw_command: float
+    stretch: float
+
+
+class RewindIL:
+    """Checkpointed split-conformal Rewind-IL, inspired by arXiv:2604.16683.
+
+    Use sensor-defined grasp and extension landmarks in place of image/VLM
+    embeddings. Verify them before saving, physically return through the
+    servo, then replan with an empty prediction history. No simulator restore.
+    """
+    # Pinch, partial load, task threshold, vessel crossing, full retraction.
+    _progress_m = (0., .002, .005, .008, .011)
+
+    def __init__(self, threshold: float):
+        if not np.isfinite(threshold) or threshold < 0:
+            raise ValueError("Expected a finite nonnegative calibration threshold")
+        self.threshold = threshold
+        self.checkpoints: list[_Checkpoint] = []
         self.previous = None
-        self.checkpoint = None
-        self.remaining = self.attempts = 0
-        self.restart = 0.
+        self.returning = False
+        self.attempts = 0
+
+    @staticmethod
+    def _pinched(obs):
+        return .08 < obs.jaw_pos < .18 and obs.jaw_effort < -.003
+
+    def _record(self, obs, jaw):
+        edge = obs.visual_edge
+        x, _, z = pos = obs.ee_pose[:3, 3]
+        if (edge.occluded or edge.confidence <= 0 or not self._pinched(obs)
+                or (edge.local_strain or 0.) >= .59
+                or np.hypot(x + .0036, z - .1124) <= .0043
+                or abs((self.checkpoints[0].position[2] - z) - edge.stretch_m) > .001):
+            return
+        milestone = int(np.searchsorted(self._progress_m, edge.stretch_m, side="right"))
+        if milestone > self.checkpoints[-1].milestone:
+            self.checkpoints.append(_Checkpoint(milestone, pos.copy(), jaw, edge.stretch_m))
+
+    def _return(self, obs):
+        tip = obs.ee_pose[:3, 3]
+        point = self.checkpoints[-1]
+        delta = point.position - tip
+        moving = np.linalg.norm(delta) > .0002
+        if point.milestone:
+            pinched = self._pinched(obs)
+            edge = obs.visual_edge
+            if not moving and edge.occluded:
+                return np.r_[np.zeros(3), point.jaw_command]
+            if not moving and (abs(edge.stretch_m - point.stretch) > .0006
+                               or obs.jaw_pos < .06):
+                # Once the material has escaped, an empty closed jaw at a
+                # loaded pose is not a restored checkpoint. Retrace to the
+                # previous verified pose until the edge is reachable again.
+                self.checkpoints.pop()
+                return self._return(obs)
+            jaw = .24 if moving and not pinched else point.jaw_command
+            reached = not moving and pinched
+        else:
+            jaw = point.jaw_command
+            reached = not moving and abs(obs.jaw_pos - jaw) < .01
+        self.returning = not reached
+        return np.r_[np.clip(24. * delta, -.03, .03), jaw]
 
     def act(self, obs, chunk):
-        if len(chunk) < 2:
-            raise ValueError("Rewind requires overlapping action chunks")
-        pos = obs.ee_pose[:3, 3]
-        if self.checkpoint is None:
-            self.checkpoint = pos.copy(), obs.jaw_pos
-        xyz, jaw = self.checkpoint
-        error = xyz - pos
-        if self.previous is not None and not self.remaining and self.attempts < 2:
-            delta = (chunk[:-1] - self.previous[1:]) / [0.005, 0.005, 0.005, 0.05]
-            disagreement = np.sqrt(np.mean(np.sum(delta**2, axis=1)))
-            lost_edge = (not obs.visual_edge.occluded and obs.jaw_pos < .06
-                         and error[2] - obs.visual_edge.stretch_m > .001)
-            off_axis = not self.attempts and abs(error[1]) > .001
-            if disagreement > 1 or lost_edge or off_axis:
-                self.remaining = 40
-                self.attempts += 1
-        if self.remaining:
-            self.remaining -= 1
-            self.restart = obs.timestamp
+        if not self.checkpoints:
+            self.checkpoints.append(_Checkpoint(0, obs.ee_pose[:3, 3].copy(), obs.jaw_pos, 0.))
+        if self.previous is not None and chunk_residual(self.previous, chunk) > self.threshold:
+            self.returning = True
             self.previous = None
-            # Return through a real motion. Lateral servoing to the
-            # checkpoint continues on replay to reject persistent drift.
-            if np.linalg.norm(error) <= .0002 and obs.jaw_pos >= .20:
-                self.remaining = 0
-            return np.r_[np.clip(20. * error, -.03, .03), jaw]
-        self.previous = chunk
-        action = chunk[0].copy()
-        if self.attempts:
-            action[1] = np.clip(20. * error[1], -.03, .03)
-        return action
+            self.attempts += 1
+        if self.returning:
+            return self._return(obs)
+        self._record(obs, chunk[0, 3])
+        self.previous = chunk.copy()
+        return chunk[0]
 
 
 def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChunkedBC,
@@ -129,14 +230,18 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         raise ValueError("Invalid method, step budget or yield threshold")
     if (method in METHODS[2:]) != (controller is not None):
         raise ValueError("Supply a controller for the three CBF methods only")
+    rewind = None
+    if method == "rewind_il":
+        if policy.rewind_threshold is None:
+            policy.rewind_threshold = calibrate_rewind(policy)
+        rewind = RewindIL(policy.rewind_threshold)
     started = perf_counter()
     sample = env.reset()
-    rewind = _Rewind()
     peak = max_plastic = product = squared_error = raw_squared = 0.
     qp_failures = interventions = retries = covered = 0
     regimes = set()
     qp_times = []
-    slipped = recovered = nogo = escalated = requires_stop = False
+    slipped = nogo = escalated = requires_stop = False
     steps = 0
     while True:
         force = float(sample.traction_N)
@@ -146,7 +251,6 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         max_plastic = max(max_plastic, abs(float(sample.plastic_strain)))
         nogo |= bool(sample.nogo_violated)
         slipped |= bool(sample.slipped)
-        recovered |= slipped and bool(sample.recovered)
         # A fault first seen during the latched release cannot justify an
         # earlier stop. Continue scoring physical outcomes through release.
         if not escalated:
@@ -168,15 +272,11 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         if sample.done or steps >= max_steps:
             break
 
-        state = axial_state(obs)
-        policy_time = obs.timestamp - rewind.restart
-        state[0] = min(1.49, policy_time)
+        state = policy_state(obs)
         chunk = policy.predict_chunk(state)
-        if policy_time >= 1.5:
-            chunk[:, :3] = 0.
         if chunk.shape[1:] != (4,):
             raise ValueError("Expected [vx, vy, vz, jaw] commands")
-        action = rewind.act(obs, chunk) if method == "rewind_il" else chunk[0]
+        action = rewind.act(obs, chunk) if rewind is not None else chunk[0]
         velocity, jaw = action[:3], action[3]
         if controller is not None:
             cmd = controller(obs, estimate, action)
@@ -217,8 +317,12 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
     if not np.isfinite([peak, product]).all() or min(peak, product) < 0:
         raise ValueError("Invalid cumulative traction measurement")
 
+    completed = bool(sample.done and sample.completed and (not slipped or sample.recovered)
+                     and not escalated and not requires_stop
+                     and not nogo and max_plastic <= yield_threshold)
+    recovered = completed and slipped and bool(sample.recovered)
     return EpisodeMetrics(
-        method=method, seed=fault.seed, scenario=scenario, completed=bool(sample.completed),
+        method=method, seed=fault.seed, scenario=scenario, completed=completed,
         plastic_yield_violated=max_plastic > yield_threshold, max_plastic_strain=max_plastic,
         peak_traction_N=peak, force_time_product_Ns=float(product), nogo_violated=nogo,
         slip_occurred=slipped, recovered=recovered, rase_escalated=escalated,
@@ -230,8 +334,8 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
                    qp_failures=qp_failures, interventions=interventions, retries=retries,
                    regimes=",".join(sorted(regimes)), force_coverage=covered / (steps + 1),
                    raw_effort_rmse_N=float(np.sqrt(raw_squared / (steps + 1))),
-                   rewinds=rewind.attempts, timed_out=steps == max_steps and not (
-                       sample.done or sample.completed or escalated)))
+                   rewinds=rewind.attempts if rewind else 0,
+                   timed_out=steps == max_steps and not sample.done))
 
 
 def run_benchmark(env_factory: Callable[[FaultSpec], Environment],

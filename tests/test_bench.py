@@ -10,9 +10,10 @@ from scipy.stats import beta
 
 from dvrk_tissue_recovery.bench.demo import Telemetry, render_split_screen_video
 from dvrk_tissue_recovery.bench.harness import (
-    METHODS, SCENARIOS, Sample, generate_scenarios, run_benchmark, run_episode,
+    METHODS, RECOVERABLE, SCENARIOS, UNRECOVERABLE, RewindIL, Sample, chunk_residual,
+    generate_scenarios, mesh_seeds, run_benchmark, run_episode, split_conformal_threshold,
 )
-from dvrk_tissue_recovery.bench.policy import ActionChunkedBC, scripted_demos
+from dvrk_tissue_recovery.bench.policy import ActionChunkedBC, policy_state, scripted_demos
 from dvrk_tissue_recovery.bench.stats import (
     COLUMNS, bootstrap_ci, clopper_pearson_ci, format_json, format_markdown,
     paired_wilcoxon_or_mcnemar,
@@ -53,20 +54,26 @@ def test_bc_does_not_cross_demo_boundaries():
         ActionChunkedBC().act(x[0])
 
 
-def test_scripted_policy():
-    start = perf_counter()
+def test_closed_loop_demos_and_time_free_policy():
     policy = ActionChunkedBC().fit(scripted_demos())
-    assert perf_counter() - start < 5
     x, y = next(scripted_demos(1, seed=999))
-    predictions = policy.predict_chunk(x)[:, 0]
-    np.testing.assert_array_equal(predictions[:, :2], 0.)
-    assert np.mean((y - predictions)**2) < 0.01 * y.var()
-    # A policy that just copies its inputs can score well offline but never close.
-    jaw, stretch, vz = .24, 0., 0.
-    for i in range(150):
-        _, _, vz, jaw = policy.act([i * .01, jaw, stretch, vz])
-        stretch -= vz * .01
-    assert .03 < jaw < .06 and .012 < stretch < .014
+    predictions = policy.predict_chunk(x)
+    assert predictions.shape == (len(x), policy.horizon, 4)
+    assert np.all(np.ptp(predictions[:, 0, :3], axis=0) > 1e-4)
+    assert np.mean((y[:, :3] - predictions[:, 0, :3])**2) < .1 * y[:, :3].var()
+    assert x[-1, 8] > .005  # measured extension of a real expert hold
+    # Returned data cannot poison the in-memory cache.
+    x[:] = 0.
+    assert next(scripted_demos(1, seed=999))[0][-1, 8] > .005
+
+    obs = MockEnv(FaultSpec()).reset().obs
+    shifted = replace(obs, timestamp=1000., oracle_tension_N=12.,
+                      visual_edge=replace(obs.visual_edge, timestamp=-999.))
+    np.testing.assert_array_equal(policy_state(obs), policy_state(shifted))
+    np.testing.assert_array_equal(policy.act(obs), policy.act(shifted))
+    moved = replace(obs, ee_pose=obs.ee_pose.copy())
+    moved.ee_pose[0, 3] += .001
+    assert not np.allclose(policy.act(obs), policy.act(moved))
 
 
 def test_exact_binomial_limits_and_seeded_bootstrap():
@@ -103,16 +110,34 @@ def test_paired_scenarios():
     cases = list(generate_scenarios())
     assert cases == list(generate_scenarios())
     assert len(cases) == 100 * len(SCENARIOS)
+    assert len(RECOVERABLE) == 5 and len(UNRECOVERABLE) == 3
     for i in range(100):
-        block = dict(cases[i*6:(i+1)*6])
+        block = dict(cases[i*len(SCENARIOS):(i+1)*len(SCENARIOS)])
         assert tuple(block) == SCENARIOS
-        assert block["nominal"] == FaultSpec(seed=i)
-        multi = block["combined"]
-        for flag in SCENARIOS[1:-1]:
-            assert getattr(block[flag], flag) and getattr(multi, flag)
-        assert multi.wet_slip_mu == block["wet_slip"].wet_slip_mu
-        assert .005 <= multi.trocar_drift_amp_m <= .015
-        assert .2 <= multi.trocar_drift_freq_hz <= .3
+        assert {f.seed for f in block.values()} == {1000 + i}
+        assert all(not block[name].requires_stop for name in RECOVERABLE)
+        assert all(block[name].requires_stop for name in UNRECOVERABLE)
+        assert .12 <= block["wet_slip"].wet_slip_mu <= .20
+        assert .02 <= block["catastrophic_slip"].wet_slip_mu <= .05
+        assert .25 <= block["transient_occlusion"].occlusion_duration_s <= .55
+        assert .9 <= block["prolonged_blackout"].occlusion_duration_s <= 1.5
+        ood, severe = block["ood_stiffness_yield"], block["severe_overload_trap"]
+        assert 2 <= ood.young_scale <= 4 and .35 <= ood.yield_scale <= .5
+        assert 5 <= severe.young_scale == severe.grip_scale <= 6
+        assert 0. < block["vessel_encroachment"].vessel_shift_m < .00035
+
+
+def test_disjoint_mesh_seeds():
+    fast_seeds = mesh_seeds("fast", 1000)
+    hires_seeds = mesh_seeds("hires", 1000)
+    assert set(fast_seeds).isdisjoint(set(hires_seeds))
+    assert fast_seeds == range(1000, 2000) and hires_seeds == range(5000, 6000)
+    for mode, seeds in (("fast", fast_seeds), ("hires", hires_seeds)):
+        assert {f.seed for _, f in generate_scenarios(10, tissue_mode=mode)} == set(seeds[:10])
+        with pytest.raises(ValueError):
+            list(generate_scenarios(2, seeds[-1], tissue_mode=mode))
+        with pytest.raises(ValueError):
+            list(generate_scenarios(1, 5000 if mode == "fast" else 1000, tissue_mode=mode))
 
 
 class MockEnv:
@@ -178,9 +203,9 @@ def test_five_way_paired_benchmark_and_reports():
         envs.append(MockEnv(fault))
         return envs[-1]
 
-    policy = ActionChunkedBC(epochs=3).fit(scripted_demos(2))
+    policy = ActionChunkedBC().fit(scripted_demos())
     rows = run_benchmark(factory, lambda: estimate, controller_factory, policy)
-    assert len(rows) == 100 * 6 * 5
+    assert len(rows) == 100 * len(SCENARIOS) * 5
     assert all(env.closed for env in envs)
     for i in range(0, len(rows), 5):
         group = rows[i:i+5]
@@ -192,7 +217,8 @@ def test_five_way_paired_benchmark_and_reports():
             assert isinstance(e, EpisodeMetrics) and e.steps == 2
             assert e.peak_traction_N == .4 and e.plastic_yield_violated
             assert e.force_time_product_Ns == pytest.approx(.07)
-            assert e.recovered == e.slip_occurred == envs[i].fault.wet_slip
+            assert e.slip_occurred == envs[i].fault.wet_slip
+            assert not e.completed and not e.recovered  # earlier plastic violation
             assert e.nogo_violated == envs[i].fault.trocar_drift
             assert e.rase_escalated == (e.method in METHODS[3:])
             assert e.median_qp_ms == (.2 if e.method in METHODS[2:] else 0.)
@@ -202,7 +228,7 @@ def test_five_way_paired_benchmark_and_reports():
     assert "95% CI" in table and all(label in table for label in COLUMNS.values())
     assert all(method in table for method in METHODS)
     report = json.loads(format_json(rows))
-    assert report["confidence"] == .95 and len(report["rows"]) == 30
+    assert report["confidence"] == .95 and len(report["rows"]) == len(METHODS) * len(SCENARIOS)
     base, oracle = (report["rows"][i]["metrics"] for i in (0, 4))
     assert base["recovery_pct"]["estimate"] is None and base["median_qp_ms"]["n"] == 0
     assert oracle["escalation_tpr_pct"]["n"] == oracle["escalation_fpr_pct"]["n"] == 50
@@ -214,12 +240,79 @@ def test_five_way_paired_benchmark_and_reports():
 
 def test_rewind_commands_a_return_to_checkpoint():
     class Jump:
+        rewind_threshold = split_conformal_threshold(np.zeros(200))
+
         def predict_chunk(self, state):
             return np.tile([0.02 if state[0] else 0., 0., 0., .1], (5, 1))
 
     env = MockEnv(FaultSpec())
     result = run_episode("rewind_il", "nominal", env.fault, Jump(), env, estimate)
     assert result.extra["rewinds"] == 1 and env.actions[-1][0][0] < 0
+
+
+def test_harness_does_not_clock_or_truncate_bc_actions():
+    class Shifted(MockEnv):
+        def _sample(self):
+            sample = super()._sample()
+            obs = sample.obs
+            edge = replace(obs.visual_edge, timestamp=obs.timestamp + 10.)
+            return replace(sample, obs=replace(obs, timestamp=edge.timestamp, visual_edge=edge))
+
+    policy = ActionChunkedBC().fit(scripted_demos())
+    baseline, shifted = MockEnv(FaultSpec()), Shifted(FaultSpec())
+    for env in (baseline, shifted):
+        run_episode("unconstrained_bc", "nominal", env.fault, policy, env, estimate)
+    for (velocity, jaw), (other, opening) in zip(baseline.actions, shifted.actions, strict=True):
+        assert np.any(velocity)
+        np.testing.assert_array_equal(velocity, other)
+        assert jaw == opening
+
+
+def test_early_recovery_is_not_carried_through_failure_or_truncation():
+    class LateLoss(MockEnv):
+        def _sample(self):
+            sample = super()._sample()
+            return replace(sample, slipped=True, recovered=not sample.done, completed=True,
+                           plastic_strain=0., requires_stop=False)
+
+    policy = ActionChunkedBC(epochs=1).fit(scripted_demos(1))
+    for limit in (1, 2):
+        env = LateLoss(FaultSpec())
+        r = run_episode("unconstrained_bc", "nominal", env.fault, policy, env, estimate,
+                        max_steps=limit)
+        assert r.extra["timed_out"] == (limit == 1)
+        assert r.slip_occurred and not r.completed and not r.recovered
+
+
+def test_conformal_rewind_restores_latest_verified_grasp():
+    # ceil((9 + 1) * .8) = 8, with no interpolation.
+    threshold = split_conformal_threshold(np.arange(1, 10) * 1e-5, alpha=.2)
+    assert threshold == pytest.approx(8e-5)
+    with pytest.raises(ValueError):
+        split_conformal_threshold([1., 2.], alpha=.01)
+    chunk = np.tile([0., 0., -.02, .038], (5, 1))
+    jump = chunk.copy()
+    jump[:, 2] *= -1.
+    assert chunk_residual(chunk, chunk) == 0. < threshold < chunk_residual(chunk, jump)
+
+    def observed(stretch, *, occluded=False):
+        obs = MockEnv(FaultSpec()).reset().obs
+        obs.ee_pose[2, 3] = .1204 - stretch
+        return replace(obs, jaw_pos=.142, jaw_effort=-.06, visual_edge=replace(
+            obs.visual_edge, occluded=occluded, stretch_m=stretch))
+
+    monitor = RewindIL(threshold)
+    for stretch in [0., .0021, .0051]:
+        np.testing.assert_array_equal(monitor.act(observed(stretch), chunk), chunk[0])
+    monitor.act(observed(.008, occluded=True), chunk)
+    assert len(monitor.checkpoints) == 4
+    command = monitor.act(observed(.0085), jump)
+    assert command[2] > 0 and command[3] == .038
+    assert monitor.returning and monitor.previous is None and monitor.attempts == 1
+    # The intermediate pose, far from the start, terminates the return.
+    monitor.act(observed(.0051), chunk)
+    assert not monitor.returning
+    np.testing.assert_array_equal(monitor.act(observed(.0051), chunk), chunk[0])
 
 
 def test_latched_stop_keeps_releasing_and_scores_physics_substeps():

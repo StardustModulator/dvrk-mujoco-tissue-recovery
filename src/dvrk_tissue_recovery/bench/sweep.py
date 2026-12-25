@@ -16,7 +16,7 @@ import scipy
 
 from ..contracts import EpisodeMetrics
 from ..sim.scene import build
-from .harness import METHODS, SCENARIOS, generate_scenarios, run_episode
+from .harness import METHODS, SCENARIOS, SEED_BASE, calibrate_rewind, generate_scenarios, run_episode
 from .integration import (
     CONTROL_HZ, DURATION_S, TissueEnvironment, controller_factory, estimator_factory,
 )
@@ -24,9 +24,9 @@ from .policy import ActionChunkedBC, scripted_demos
 from .stats import benchmark_table
 
 
-def paired_cases(n, seed):
-    """One scenario per independent seed, cycling through the six strata."""
-    for i, case in enumerate(generate_scenarios(n, seed)):
+def paired_cases(n, seed, *, tissue_mode="fast"):
+    """One scenario per independent seed, cycling through the strata."""
+    for i, case in enumerate(generate_scenarios(n, seed, tissue_mode=tissue_mode)):
         block, scenario = divmod(i, len(SCENARIOS))
         if scenario == block % len(SCENARIOS):
             yield case
@@ -83,7 +83,12 @@ def _restore(checkpoint, jobs, results):
 def run_sweep(fast=102, hires=24, seed=1000, workers=8, checkpoint=None):
     if min(fast, hires, workers) < 1:
         raise ValueError("Expected positive counts")
-    cases = {mode: list(paired_cases(n, seed)) for mode, n in (("fast", fast), ("hires", hires))}
+    offset = seed - SEED_BASE["fast"] if seed >= SEED_BASE["fast"] else seed
+    cases = {mode: list(paired_cases(n, offset, tissue_mode=mode))
+             for mode, n in (("fast", fast), ("hires", hires))}
+    fast_seeds = {spec.seed for _, spec in cases["fast"]}
+    hires_seeds = {spec.seed for _, spec in cases["hires"]}
+    assert fast_seeds.isdisjoint(hires_seeds)
     jobs = []
     for i in range(max(fast, hires)):
         for mode, pairs in cases.items():
@@ -91,6 +96,7 @@ def run_sweep(fast=102, hires=24, seed=1000, workers=8, checkpoint=None):
                 name, spec = pairs[i]
                 jobs.extend((mode, name, spec, method) for method in METHODS)
     policy = ActionChunkedBC().fit(scripted_demos())
+    policy.rewind_threshold = calibrate_rewind(policy)
     worker = partial(_episode, policy=policy, duration_s=DURATION_S)
     results = {mode: [] for mode in cases}
     count = _restore(checkpoint, jobs, results)
@@ -108,10 +114,11 @@ def run_sweep(fast=102, hires=24, seed=1000, workers=8, checkpoint=None):
 
     report = dict(
         mujoco=mujoco.__version__, python=platform.python_version(), numpy=np.__version__,
-        scipy=scipy.__version__, workers=workers, first_seed=seed, duration_s=DURATION_S,
+        scipy=scipy.__version__, workers=workers, first_seed=min(fast_seeds),
+        first_hires_seed=min(hires_seeds), duration_s=DURATION_S,
         physics_hz=2000, control_hz=CONTROL_HZ, training_seed=0,
         methods=METHODS, scenarios=SCENARIOS, confidence=.95,
-        allocation="Round-robin scenario per seed, same first seeds in both resolutions",
+        allocation="Round-robin scenario per seed, disjoint mesh seed blocks",
         intervals="Clopper-Pearson percentages, percentile bootstrap continuous metrics",
         bootstrap_samples=2000, bootstrap_seed=0,
     )
