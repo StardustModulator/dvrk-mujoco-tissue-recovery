@@ -314,3 +314,120 @@ def test_oracle_requires_explicit_signal_and_sensorless_is_invariant_to_it():
         assert plain(obs) == with_extra_signal(measured)
     oracle.reset()
     assert oracle(replace(sample(), oracle_tension_N=0.0)).tension_hat_N == 0
+
+
+def _rms(values):
+    return float(np.sqrt(np.mean(np.square(values))))
+
+
+@pytest.mark.parametrize("young_scale,stroke", [(1., .0132), (3., .0065), (5., .0045)])
+def test_rendered_pull_stiffness_and_blackout(young_scale, stroke):
+    """Score on the evaluator side only, with no material inputs to perception."""
+    from dvrk_tissue_recovery.contracts import FaultSpec
+    from dvrk_tissue_recovery.sim import DVRKTissueEnv
+    from dvrk_tissue_recovery.sim.scene import CLOSE, OPEN
+
+    modes = ("motor_only", "rgb_only", "fused_sensorless", "oracle_dv5")
+    estimators = [SensorlessMultimodalEstimator(mode=mode, seed=1) for mode in modes]
+    fault = FaultSpec(seed=1, stiffness_yield_shift=True, young_scale=young_scale,
+                      visual_occlusion=True, occlusion_start_s=1.30, occlusion_duration_s=.45)
+    env = DVRKTissueEnv(fault_spec=fault, oracle=True)
+    displacement, traction, motor_error, fused_error, weights = [], [], [], [], []
+    blind_motor_error, blind_oracle_error, covered = [], [], []
+    exposures = set()
+    try:
+        obs = env.reset()
+        for i in range(181):
+            if i:
+                k = i - 1
+                jaw = CLOSE + (OPEN - CLOSE) * max(0., 1 - k / 15)
+                vz = -stroke * np.pi * np.sin(np.pi * (k - 24.5) / 50) if 25 <= k < 75 else 0.
+                obs = env.step_cartesian_velocity([0., 0., vz], jaw)
+            motor, rgb, fused, oracle = [estimator(obs) for estimator in estimators]
+            truth = env.evaluator.traction_N
+            edge = obs.visual_edge
+            assert edge.occluded == (130 <= i < 175)
+            assert motor.motor_weight == 1. and motor.rgb_weight == 0.
+            assert fused.motor_weight + fused.rgb_weight == pytest.approx(1.)
+            assert 0 < fused.stiffness_variance and 0 < fused.K_hat_N_per_m
+            if i < 130:
+                exposures.add(edge.capture_timestamp_s)
+                displacement.append(edge.stretch_m - env.evaluator.stretch_m)
+                assert rgb.motor_weight == 0. and rgb.rgb_weight == 1.
+                assert rgb.K_hat_N_per_m == 155.
+                if 1.5 <= truth <= 3.:
+                    traction.append(truth)
+                    motor_error.append(motor.tension_hat_N - truth)
+                    fused_error.append(fused.tension_hat_N - truth)
+                    weights.append(fused.motor_weight)
+                    covered.append(abs(fused_error[-1]) <= fused.tension_uncertainty_N)
+            if i == 129:
+                stiffness = fused.K_hat_N_per_m
+                covariance = fused.stiffness_variance
+                # Compare measured secant stiffness at this operating point.
+                target = truth / env.evaluator.stretch_m
+                assert stiffness == pytest.approx(target, rel=.15)
+            if edge.occluded:
+                assert not env.camera_rgb.any() and edge.confidence == 0.
+                assert fused.regime is RegimeEstimate.OCCLUDED
+                assert (fused.K_hat_N_per_m, fused.stiffness_variance) == (stiffness, covariance)
+                assert fused.motor_weight == 1. and fused.tension_hat_N == motor.tension_hat_N
+                assert rgb.rgb_weight == 0. and rgb.tension_uncertainty_N >= 3.5
+                blind_motor_error.append(motor.tension_hat_N - truth)
+                blind_oracle_error.append(oracle.tension_hat_N - truth)
+        assert env.camera_rgb.shape == (144, 192, 3) and env.camera_rgb.std() > 10.
+        assert len(exposures) == 39  # 30 Hz for 1.3 s, including t=0
+        assert _rms(displacement) < .001
+        assert len(traction) > 50
+        assert .4 < _rms(motor_error) < 1.2
+        assert _rms(traction) / _rms(motor_error) > 2.
+        assert .15 < np.mean(weights) < .65
+        assert _rms(fused_error) < _rms(motor_error)
+        assert np.mean(covered) >= .90
+        assert _rms(blind_motor_error) < 1.2
+        assert .003 < _rms(blind_oracle_error) < .025
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("factor", [2., 3., 5.])
+def test_rls_identifies_an_in_episode_step_and_ignores_cached_frames(factor):
+    estimator = SensorlessMultimodalEstimator()
+    x = .004
+    for i in range(200):
+        stiffness = 155. * (factor if i >= 100 else 1.)
+        obs = sample(.01 * i, x, x * stiffness)
+        edge = replace(obs.visual_edge, capture_timestamp_s=.04 * (i // 4))
+        result = estimator(replace(obs, visual_edge=edge))
+        if i % 4:
+            assert result.stiffness_variance == previous.stiffness_variance
+            assert result.K_hat_N_per_m == previous.K_hat_N_per_m
+        previous = result
+    assert result.K_hat_N_per_m == pytest.approx(stiffness, rel=.1)
+    estimator.reset()
+    assert estimator(sample()).K_hat_N_per_m == 155.
+
+
+def test_ablation_channel_independence_and_oracle_replay():
+    from dvrk_tissue_recovery.perception.strip import StripEstimator
+
+    assert StripEstimator is SensorlessMultimodalEstimator
+    with pytest.raises(ValueError, match="mode"):
+        StripEstimator(mode="typo")
+    with pytest.raises(ValueError, match="forgetting"):
+        StripEstimator(forgetting_factor=1.)
+    obs = sample(stretch=.006, load=2.)
+    rgb = StripEstimator(mode="rgb_only")
+    altered = replace(obs, joint_effort=np.full(6, np.nan), jaw_effort=np.nan)
+    assert rgb(altered) == StripEstimator(mode="rgb_only")(obs)
+    motor = StripEstimator(mode="motor_only")
+    hidden = replace(obs.visual_edge, occluded=True, confidence=0., stretch_m=np.nan)
+    assert motor(replace(obs, visual_edge=hidden)) == StripEstimator(mode="motor_only")(obs)
+    oracle = StripEstimator(mode="oracle_dv5", seed=9)
+    with pytest.raises(ValueError, match="oracle_tension_N"):
+        oracle(obs)
+    measured = replace(obs, oracle_tension_N=1.5)
+    result = oracle(measured)
+    assert result.tension_hat_N != 1.5
+    oracle.reset()
+    assert oracle(measured) == result
