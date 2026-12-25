@@ -1,5 +1,6 @@
 """Closed-loop checks on the real plant, including independent scoring and encoding."""
 from dataclasses import asdict, replace
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import numpy as np
 import pytest
 
 from dvrk_tissue_recovery.bench.harness import (
-    METHODS, SCENARIOS, UNRECOVERABLE, generate_scenarios, run_episode,
+    METHODS, SCENARIOS, UNRECOVERABLE, generate_scenarios, run_case, run_episode,
 )
 from dvrk_tissue_recovery.bench.integration import (
     DURATION_S, TissueEnvironment, controller_factory, estimator_factory,
@@ -29,13 +30,13 @@ def policy():
 
 
 def episode(method, scenario, fault, policy, duration=DURATION_S):
-    adapter = TissueEnvironment(fault, duration)
+    oracle = method == "oracle_dv5_cbf_recovery"
+    adapter = TissueEnvironment(fault, duration, oracle=oracle)
     control = controller_factory(method) if method in METHODS[2:] else None
-    estimate = estimator_factory()
+    estimate = estimator_factory("oracle_dv5" if oracle else "fused_sensorless", seed=fault.seed)
 
     def guarded(obs):
-        # Even the oracle uses the unprivileged classifier.
-        assert obs.oracle_tension_N is None
+        assert (obs.oracle_tension_N is not None) == oracle
         return estimate(obs)
 
     try:
@@ -56,9 +57,15 @@ def test_five_way_wet_slip(policy, tmp_path):
     results = [episode(m, "wet_slip", fault, policy) for m in METHODS]
     bc, rewind, filtered, full, oracle = results
     assert all(r.slip_occurred for r in results)
-    assert all(1.0 < r.extra["raw_effort_rmse_N"] < 1.5 for r in results)
-    assert all(0. < r.force_rmse_N < .1 for r in results[:-1])
-    assert .005 < full.force_rmse_N < .1 and oracle.force_rmse_N == 0.
+    # Under RGB tracking and noisy current, require real error reduction
+    # against each policy's own effort trace and calibrated interval coverage.
+    assert all(1.0 < r.extra["raw_effort_rmse_N"] < 1.6 for r in results)
+    for r in results[:-1]:
+        assert 0. < r.force_rmse_N < min(.25, .2 * r.extra["raw_effort_rmse_N"])
+        assert r.extra["force_coverage"] >= .9
+    assert .005 < oracle.force_rmse_N < .015 < full.force_rmse_N
+    assert oracle.extra["mean_force_uncertainty_N"] == pytest.approx(.02)
+    assert full.extra["mean_force_uncertainty_N"] > .02
     assert not bc.completed and rewind.extra["rewinds"] > 0
     assert policy.rewind_threshold > 0.
     assert all(not r.extra["requires_stop"] for r in results)
@@ -197,7 +204,38 @@ def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     elif scenario == "prolonged_blackout":
         assert "occluded" in result.extra["regimes"]
     else:
-        assert result.peak_traction_N > 3.
+        # The safety controller can arrest loading before the 3.5 N
+        # ceiling. Verify a loaded, force-limited stall and latched stop.
+        assert result.extra["force_barrier_active"] > 0
+        assert result.extra["retries"] == 2
+        assert 2. < result.peak_traction_N < evaluator.FORCE_LIMIT_N
+
+
+def test_unfiltered_overload_exceeds_hold_limit(policy):
+    fault = dict(generate_scenarios(1))["severe_overload_trap"]
+    result = episode(METHODS[0], "severe_overload_trap", fault, policy)
+    assert result.peak_traction_N > evaluator.FORCE_LIMIT_N
+
+
+@pytest.mark.parametrize("mesh,scenario,offset", [
+    ("hires", "nominal", 0),
+    ("fast", "ood_stiffness_yield", 3),
+    ("hires", "ood_stiffness_yield", 3),
+])
+def test_regulated_hold_is_not_a_stall(policy, mesh, scenario, offset):
+    fault = dict(generate_scenarios(1, offset, tissue_mode=mesh))[scenario]
+    env = partial(TissueEnvironment, tissue_mode=mesh)
+    full, oracle = [run_case(method, scenario, fault, policy, env, estimator_factory,
+                             controller_factory) for method in METHODS[3:]]
+    for result in (full, oracle):
+        assert result.completed and not result.rase_escalated and not result.slip_occurred
+        assert result.extra["retries"] == result.extra["qp_failures"] == 0
+        assert result.extra["nogo_barrier_active"] > 0
+        assert result.extra["force_coverage"] >= .9
+        if scenario == "ood_stiffness_yield":
+            assert result.extra["force_barrier_active"] > 0
+    assert .005 < oracle.force_rmse_N < .015 < full.force_rmse_N
+    assert oracle.extra["mean_force_uncertainty_N"] < full.extra["mean_force_uncertainty_N"]
 
 
 def test_material_and_vessel_faults_are_physical_and_reset():

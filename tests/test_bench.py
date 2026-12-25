@@ -181,8 +181,8 @@ def estimate(obs):
 def controller_factory(method):
     def control(obs, est, action):
         if method == "oracle_dv5_cbf_recovery":
-            assert obs.oracle_tension_N == est.tension_hat_N == 2*obs.timestamp
-            assert est.tension_uncertainty_N == 0
+            assert obs.oracle_tension_N is None
+            assert est.tension_hat_N == 999. and est.tension_uncertainty_N == .02
         else:
             assert obs.oracle_tension_N is None and est.tension_uncertainty_N > 0
         stop = method != "cbf_no_recovery" and obs.timestamp > 0
@@ -199,12 +199,25 @@ def controller_factory(method):
 def test_five_way_paired_benchmark_and_reports():
     envs = []
 
-    def factory(fault):
+    def factory(fault, *, oracle):
+        assert oracle == (len(envs) % len(METHODS) == 4)
         envs.append(MockEnv(fault))
         return envs[-1]
 
+    def estimator(mode, *, seed):
+        if mode == "fused_sensorless":
+            return estimate
+        assert mode == "oracle_dv5"
+
+        def instrument(obs):
+            # Deliberately different from scoring truth. Only this estimator
+            # may see the channel, and the harness must preserve its interval.
+            return EstimatorOutput(obs.timestamp, obs.oracle_tension_N, .02, .01, 0., 0.,
+                                   RegimeEstimate.ELASTIC, True)
+        return instrument
+
     policy = ActionChunkedBC().fit(scripted_demos())
-    rows = run_benchmark(factory, lambda: estimate, controller_factory, policy)
+    rows = run_benchmark(factory, estimator, controller_factory, policy)
     assert len(rows) == 100 * len(SCENARIOS) * 5
     assert all(env.closed for env in envs)
     for i in range(0, len(rows), 5):
@@ -223,7 +236,8 @@ def test_five_way_paired_benchmark_and_reports():
             assert e.rase_escalated == (e.method in METHODS[3:])
             assert e.median_qp_ms == (.2 if e.method in METHODS[2:] else 0.)
             assert e.force_rmse_N == pytest.approx(
-                0. if e.method == METHODS[-1] else np.sqrt(.2/3))
+                np.sqrt(np.mean((999. - np.array([0., .2, .4]))**2))
+                if e.method == METHODS[-1] else np.sqrt(.2/3))
     table = format_markdown(rows)
     assert "95% CI" in table and all(label in table for label in COLUMNS.values())
     assert all(method in table for method in METHODS)
@@ -356,3 +370,16 @@ def test_render_split_screen_60_fps(tmp_path):
     with pytest.raises(ValueError):
         render_split_screen_video(frames[:1], data, path)
     assert path.read_bytes() == original
+
+
+def test_oracle_cannot_fall_back_to_evaluator_force():
+    class Uninstrumented(MockEnv):
+        def reset(self):
+            sample = super().reset()
+            return replace(sample, obs=replace(sample.obs, oracle_tension_N=None))
+
+    method = "oracle_dv5_cbf_recovery"
+    env = Uninstrumented(FaultSpec())
+    with pytest.raises(ValueError, match="instrumented observation"):
+        run_episode(method, "nominal", env.fault, ActionChunkedBC(), env, estimate,
+                    controller_factory(method))

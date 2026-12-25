@@ -4,7 +4,6 @@ Imports are local so the pure CPU tests and Gate 0 replay work independently.
 """
 from __future__ import annotations
 
-from dataclasses import replace
 from functools import partial
 
 import numpy as np
@@ -22,7 +21,8 @@ CONTROL_HZ = 100
 class TissueEnvironment:
     """Expose the 100 Hz observation stream and separately score 2 kHz dynamics."""
 
-    def __init__(self, fault: FaultSpec, duration_s: float = DURATION_S, tissue_mode: str = "fast"):
+    def __init__(self, fault: FaultSpec, duration_s: float = DURATION_S, tissue_mode: str = "fast",
+                 *, oracle: bool = False):
         from ..sim import DVRKTissueEnv
         from ..sim.faults import BenchmarkFault
 
@@ -37,7 +37,7 @@ class TissueEnvironment:
                 or (fault.wet_slip and fault.wet_slip_mu <= .05)
                 or (fault.stiffness_yield_shift and fault.young_scale >= 5.))
 
-        self.env = DVRKTissueEnv(tissue_mode, fault_spec=fault, control_dt=1 / CONTROL_HZ)
+        self.env = DVRKTissueEnv(tissue_mode, fault_spec=fault, control_dt=1 / CONTROL_HZ, oracle=oracle)
         self.fault = fault
         self.duration_s = duration_s
 
@@ -65,40 +65,27 @@ class TissueEnvironment:
         self.env.close()
 
 
-def estimator_factory():
+def estimator_factory(mode="fused_sensorless", *, seed=0):
     from ..perception.strip import StripEstimator
 
-    return StripEstimator().update
+    return StripEstimator(mode=mode, seed=seed).update
 
 
 def controller_factory(method):
     from ..control.strip import StripController
-    from ..perception.observer import GeneralizedMomentumObserver
 
-    controller = StripController(recovery=method != "cbf_no_recovery")
-    motor = GeneralizedMomentumObserver()
-
-    def filtered(obs, est, action):
-        # A very stiff grasp can invalidate the optical material prior. Even
-        # the lower end of the independent motor interval must fit inside
-        # the force barrier. The oracle already supplies measured tension.
-        if obs.oracle_tension_N is None:
-            force, width = motor.update(obs)
-            allowance = force - width - est.tension_hat_N
-            if est.contact_detected and allowance > est.tension_uncertainty_N:
-                est = replace(est, tension_uncertainty_N=allowance)
-        return controller(obs, est, action)
-
-    return filtered
+    return StripController(recovery=method != "cbf_no_recovery")
 
 
-def run_integrated(n_seeds=100, seed=0, *, policy=None, duration_s=DURATION_S, tissue_mode="fast"):
+def run_integrated(n_seeds=100, seed=0, *, policy=None, duration_s=DURATION_S, tissue_mode="fast",
+                   sensorless_mode="fused_sensorless"):
     """Cross each mesh-local seed with all eight scenarios and five methods."""
     if policy is None:
         policy = ActionChunkedBC().fit(scripted_demos())
     factory = partial(TissueEnvironment, duration_s=duration_s, tissue_mode=tissue_mode)
     cases = generate_scenarios(n_seeds, seed, tissue_mode=tissue_mode)
-    return run_benchmark(factory, estimator_factory, controller_factory, policy, scenarios=cases)
+    return run_benchmark(factory, estimator_factory, controller_factory, policy, scenarios=cases,
+                         sensorless_mode=sensorless_mode)
 
 
 def _outline(env, vertices, rgb):

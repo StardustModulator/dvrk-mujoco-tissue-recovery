@@ -28,10 +28,6 @@ class ReleasePhase(str, Enum):
 class QPResult(CBFCommand):
     """Per-command activity flags for computing rates over control ticks."""
 
-    force_barrier_active: bool = False
-    strain_barrier_active: bool = False
-    nogo_barrier_active: bool = False
-    velocity_box_active: bool = False
     K_eff: float = 0.
     tension_uncertainty_N: float = 0.
     release_phase: ReleasePhase | None = None
@@ -228,7 +224,7 @@ class RobustISSfCBFQP:
         """An explicit per-step value takes precedence over the sensor estimate."""
         if override is not None:
             return override
-        return getattr(est, "K_hat_N_per_m", 0.) or self.K_eff
+        return est.K_hat_N_per_m or self.K_eff
 
     def _backoff(self, mount: Vector) -> Vector:
         """Damp the axial retreat to respect all fixtures, or hold if blocked."""

@@ -65,6 +65,7 @@ class SafetySupervisor:
         self._saturated_since = self._blind_since = self._unsafe_since = inf
         self._started = 0.
         self._home = None
+        self._progress = 0.
         self._jaw_start = self.jaw_closed_rad
         self._last_jaw = self.jaw_closed_rad
         self.release_phase = None
@@ -194,11 +195,30 @@ class SafetySupervisor:
             np.max(abs(nominal.ee_vel_cmd - reference)) > 1e-8
         )
         blind = obs.visual_edge.occluded or est.regime is RegimeEstimate.OCCLUDED
-        unsafe = (min(nominal.h_force, nominal.h_strain) < -1e-10
-                  or nominal.qp_status != "optimal")
-        # A regulated hold within the goal region is not a deadlock.
-        strip = self.regrasp_depth_m is not None
-        stalled = saturated and (not strip or est.strain_hat * self.qp.rest_length_m < .005)
+        # Losing vision increases Delta_F abruptly. Keep the full force
+        # constraint, but distinguish an uncertain upper bound during measured
+        # relief from a sustained overload. Blindness has its own hard timeout.
+        relieving = (blind and est.tension_hat_N < self.qp.F_max
+                     and self.qp.pull_axis @ obs.ee_vel[:3] < -.002)
+        unsafe = (nominal.h_strain < -1e-10 or nominal.qp_status != "optimal"
+                  or (nominal.h_force < -1e-10 and not relieving))
+        # A binding rate limit can still advance the grip. Restart the
+        # deadlock timer for each 0.25 mm of measured axial progress.
+        stalled = saturated
+        if self.regrasp_depth_m is not None:
+            progress = self.qp.pull_axis @ (obs.ee_pose[:3, 3] - self._home)
+            # Lateral fixture regulation alone cannot diagnose a blocked pull.
+            # The RGB edge can sit one pixel below the goal throughout a
+            # steady pinch. Accept encoder travel only within one pixel of
+            # the visible edge. Slip, overload and outage checks stay active.
+            stretch = est.strain_hat * self.qp.rest_length_m
+            held = (est.contact_detected and not blind and progress >= .005
+                    and abs(progress - stretch) <= .0006)
+            stalled = (saturated and nominal.force_barrier_active
+                       and stretch < .005 and not held
+                       and progress < self._progress + .00025)
+            if not stalled or progress < self._progress:
+                self._progress = progress
         self._saturated_since = min(self._saturated_since, now) if stalled else inf
         self._blind_since = min(self._blind_since, now) if blind else inf
         self._unsafe_since = min(self._unsafe_since, now) if unsafe else inf
