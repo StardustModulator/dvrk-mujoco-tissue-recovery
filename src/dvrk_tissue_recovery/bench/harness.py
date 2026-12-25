@@ -28,7 +28,7 @@ def generate_scenarios(n_seeds: int = 100, seed: int = 0) -> Iterator[tuple[str,
         rng = np.random.default_rng(s)
         faults = {
             "wet_slip": dict(wet_slip=True, wet_slip_time_s=rng.uniform(0.55, 0.85),
-                             wet_slip_mu=rng.uniform(0.12, 0.25)),
+                             wet_slip_mu=rng.uniform(0.12, 0.20)),
             "stiffness_yield_shift": dict(stiffness_yield_shift=True,
                                           young_scale=rng.uniform(1.2, 1.6),
                                           yield_scale=rng.uniform(0.55, 0.85)),

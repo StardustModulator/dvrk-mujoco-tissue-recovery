@@ -1,9 +1,12 @@
 <mujoco model="PSM1">
   <!-- Classic PSM with geometry-estimated nominal inertials. See NOTICE and README.md. -->
   <compiler angle="radian" meshdir="meshes" />
-  <option timestep="0.0005" integrator="discrete" cone="elliptic" impratio="100" solver="Newton" iterations="40" tolerance="1e-9">
+  <option timestep="0.0005" integrator="discrete" cone="elliptic" impratio="300" solver="Newton" iterations="40" tolerance="1e-9">
     <flag speculative="enable" primalnoslip="enable" />
   </option>
+  <!-- Pad boxes are canted inward 0.11 rad. Their inner distal corners
+       meet on the midline at zero opening, with a nearly parallel bite
+       around the 2.6 mm flap. 32 mNm at 6 mm gives ~5.3 N per jaw. -->
   <!-- Visual CAD is separate from the active capsule / distal pad envelopes. -->
   <default>
     <default class="visual">
@@ -13,7 +16,7 @@
       <geom type="capsule" group="3" rgba=".25 .8 .55 .35" density="0" solref=".002 1" />
     </default>
     <default class="pad">
-      <geom type="box" size=".00054 .00265 .00082" group="3" density="0" rgba=".95 .56 .1 .5" contype="3" conaffinity="3" friction=".7 .0001 .00001" solref=".001 1" solimp=".99 .999 .0001" />
+      <geom type="box" size=".00054 .00265 .00082" group="3" density="0" rgba=".95 .56 .1 .5" contype="3" conaffinity="3" friction=".72 .0001 .00001" solref=".001 1" solimp=".99 .999 .0001" />
     </default>
   </default>
   <asset>
@@ -78,13 +81,13 @@
                   <inertial pos="5e-07 0.0036195 0.000469" quat="0.5 0.5 -0.5 0.5" mass="0.00035" diaginertia="4.92464e-09 4.50814e-09 9.415175e-10" />
                   <joint name="jaw_1" range="0 .69813" armature=".000002" damping=".00003" solreflimit=".001 1" />
                   <geom class="visual" pos="0.0 0.0 0.0" rgba=".78 .8 .84 1" mesh="tip_006_1" />
-                  <geom class="pad" name="pad_1" pos="-.00054 .00690 0" />
+                  <geom class="pad" name="pad_1" pos="-0.0008276488 .00690 0" euler="0 0 -0.11" />
                 </body>
                 <body name="PSM1_jaw_2_link" gravcomp="1">
                   <inertial pos="-5e-07 0.0036195 -0.0004945" quat="0.5 0.5 -0.5 0.5" mass="0.00035" diaginertia="4.92464e-09 4.50814e-09 9.415175e-10" />
                   <joint name="jaw_2" range="-.69813 0" armature=".000002" damping=".00003" solreflimit=".001 1" />
                   <geom class="visual" pos="0.0 0.0 0.0" rgba=".78 .8 .84 1" mesh="tip_006_2" />
-                  <geom class="pad" name="pad_2" pos=".00054 .00690 0" />
+                  <geom class="pad" name="pad_2" pos="0.0008276488 .00690 0" euler="0 0 0.11" />
                 </body>
               </body>
             </body>
@@ -164,7 +167,7 @@
     <position name="act_roll" joint="roll" kp="12" kv="0.055" forcerange="-0.12 0.12" />
     <position name="act_wrist_pitch" joint="wrist_pitch" kp="12" kv="0.055" forcerange="-0.08 0.08" />
     <position name="act_wrist_yaw" joint="wrist_yaw" kp="12" kv="0.055" forcerange="-0.08 0.08" />
-    <position name="act_jaw_1" joint="jaw_1" kp="0.02" kv="0.00037" forcerange="-0.015 0.015" />
-    <position name="act_jaw_2" joint="jaw_2" kp="0.02" kv="0.00037" forcerange="-0.015 0.015" />
+    <position name="act_jaw_1" joint="jaw_1" kp="0.32" kv="0.0025" forcerange="-0.032 0.032" />
+    <position name="act_jaw_2" joint="jaw_2" kp="0.32" kv="0.0025" forcerange="-0.032 0.032" />
   </actuator>
 </mujoco>

@@ -5,12 +5,13 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 
+from .assets import PSM_CLASSIC as PSM
+
 ROOT = Path(__file__).resolve().parents[2]
-PSM = ROOT / "assets" / "psm_classic.xml"
 DRIVES = ("yaw", "pitch", "insertion", "roll", "wrist_pitch", "wrist_yaw", "jaw_1", "jaw_2")
 MIMICS = ("pitch_2", "pitch_4", "pitch_6", "pitch_5", "pitch_3")
 RATIOS = np.array([1, -1, 1, -1, 1])
-LIMITS = np.array([3, 3, 15, .12, .08, .08, .015, .015])
+LIMITS = np.array([3, 3, 15, .12, .08, .08, .032, .032])
 # Broad sanity windows in grams, including the virtual pitch frame.
 MASS_G = dict(yaw=(200, 700), pitch=(.1, 5), adaptor=(80, 350), roll=(10, 80),
               wrist_pitch=(.2, 5), wrist_yaw=(.1, 3), jaw_1=(.05, 1), jaw_2=(.05, 1),
@@ -23,14 +24,29 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
+def equality_counts(m):
+    """Count constraints in the compiled model, including inactive ones."""
+    welds = int(np.count_nonzero(m.eq_type == mj.mjtEq.mjEQ_WELD))
+    connects = int(np.count_nonzero(m.eq_type == mj.mjtEq.mjEQ_CONNECT))
+    joints = m.eq_type == mj.mjtEq.mjEQ_JOINT
+    mimics = sum(m.joint(int(a)).name.split("/")[-1] in MIMICS
+                 and m.joint(int(b)).name.split("/")[-1] == "pitch"
+                 for a, b in zip(m.eq_obj1id[joints], m.eq_obj2id[joints]) if b >= 0)
+    return dict(neq=m.neq, mimics=mimics, neq_grasp=welds + connects,
+                welds=welds, connects=connects)
+
+
 def check_structure(m):
-    # These indices are also used in the fast per-step measurements.
-    names = [m.joint(i).name for i in range(13)]
-    require(names == list(DRIVES + MIMICS) and m.nu == 8 and
-            np.array_equal(m.actuator_trnid[:, 0], np.arange(8)), "Unexpected joint order or drive")
-    require(m.neq == 5 and np.all(m.eq_type == mj.mjtEq.mjEQ_JOINT)
-            and np.all(m.eq_active0) and np.array_equal(m.eq_obj1id, [8, 12, 9, 11, 10])
-            and np.all(m.eq_obj2id == 1) and np.array_equal(m.eq_data[:, 1], RATIOS[m.eq_obj1id - 8])
+    prefix = "arm/" if m.nflex else ""
+    offset = m.joint(prefix + "yaw").id
+    names = [m.joint(offset + i).name for i in range(13)]
+    require(names == [prefix + name for name in DRIVES + MIMICS] and m.nu == 8 and
+            np.array_equal(m.actuator_trnid[:, 0], offset + np.arange(8)), "Unexpected joint order or drive")
+    eq = equality_counts(m)
+    require(eq["neq"] == eq["mimics"] == 5 and eq["neq_grasp"] == 0
+            and np.all(m.eq_active0) and np.array_equal(m.eq_obj1id - offset, [8, 12, 9, 11, 10])
+            and np.all(m.eq_obj2id == offset + 1)
+            and np.array_equal(m.eq_data[:, 1], RATIOS[m.eq_obj1id - offset - 8])
             and not m.eq_data[:, [0, 2, 3, 4]].any(), "Expected only the five pitch mimics")
     require(np.all(m.actuator_forcelimited) and
             np.allclose(m.actuator_forcerange, np.column_stack((-LIMITS, LIMITS))),
@@ -39,7 +55,7 @@ def check_structure(m):
                                     mj.mjtDisableBit.mjDSBL_CONSTRAINT |
                                     mj.mjtDisableBit.mjDSBL_EQUALITY), "Constraints disabled")
     colliders = (m.geom_contype & m.geom_conaffinity & 1).nonzero()[0]
-    covered = {m.body(m.geom_bodyid[i]).name for i in colliders}
+    covered = {m.body(m.geom_bodyid[i]).name.removeprefix(prefix) for i in colliders}
     expected = {f"PSM1_{name}_link" for name in MASS_G if name != "pitch"}
     require(expected | {"PSM1_base_link"} == covered, "Missing PSM collision coverage")
     # Exclusions must be directly connected links or neighbors in the physical
@@ -48,20 +64,20 @@ def check_structure(m):
                  for i in range(1, m.nbody)}
     for a, b in (("base", "yaw"), ("pitch_3", "pitch_4"), ("pitch_5", "insertion"),
                  ("insertion", "adaptor")):
-        neighbors.add(frozenset({f"PSM1_{a}_link", f"PSM1_{b}_link"}))
+        neighbors.add(frozenset({f"{prefix}PSM1_{a}_link", f"{prefix}PSM1_{b}_link"}))
     require(m.nexclude == 14 and all(
         frozenset({m.body(sig >> 16).name, m.body(sig & 65535).name}) in neighbors
         for sig in m.exclude_signature), "Invalid adjacent-link exclusions")
-    pads = [m.geom(f"pad_{i}").id for i in (1, 2)]
+    pads = [m.geom(f"{prefix}pad_{i}").id for i in (1, 2)]
     require(set(np.flatnonzero((m.geom_contype | m.geom_conaffinity) & 2)) == set(pads),
             "Only the two pad boxes may interact with the sheet")
     for i, g in enumerate(pads):
-        require(m.geom_bodyid[g] == m.jnt_bodyid[6+i] and
+        require(m.geom_bodyid[g] == m.jnt_bodyid[offset+6+i] and
                 m.geom_type[g] == mj.mjtGeom.mjGEOM_BOX and
-                m.jnt_type[6+i] == mj.mjtJoint.mjJNT_HINGE, "Pad must rotate with its jaw")
+                m.jnt_type[offset+6+i] == mj.mjtJoint.mjJNT_HINGE, "Pad must rotate with its jaw")
     if m.nflex:
         require(m.nflex == 1 and m.flex_contype[0] == m.flex_conaffinity[0] == 2
-                and m.flex_dim[0] == 2 and 100 <= m.nflexvert <= 315
+                and m.flex_dim[0] == 2 and m.nflexvert > 0
                 and m.flex_plasticmode[0] == 2 and m.nplastic == len(m.flex_elemedge),
                 "Expected one 2-D sheet with stretch plasticity only")
     return pads
@@ -89,7 +105,7 @@ def inspect_arm(m):
                 collision_geoms=int(np.count_nonzero(m.geom_contype & 1)),
                 excluded_pairs=[[m.body(sig >> 16).name, m.body(sig & 65535).name]
                                 for sig in m.exclude_signature],
-                out_of_range_self_contact_probe_mm=depth, neq=m.neq, neq_grasp=0, welds=0,
+                out_of_range_self_contact_probe_mm=depth, **equality_counts(m),
                 effort_limits_Nm_or_N=dict(zip(DRIVES, m.actuator_forcerange[:, 1].tolist())))
 
 

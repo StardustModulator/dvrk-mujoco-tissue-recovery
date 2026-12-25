@@ -15,6 +15,7 @@ import numpy as np
 import scipy
 
 from ..contracts import EpisodeMetrics
+from ..scene import build
 from .harness import METHODS, SCENARIOS, generate_scenarios, run_episode
 from .integration import (
     CONTROL_HZ, DURATION_S, TissueEnvironment, controller_factory, estimator_factory,
@@ -116,16 +117,18 @@ def run_sweep(fast=102, hires=24, seed=1000, workers=8, checkpoint=None):
     )
     for mode in cases:
         report[mode] = summarize(cases[mode], results[mode])
+        report[mode]["vertices"] = build(tissue_mode=mode).nflexvert
     return report
 
 
 def summary_markdown(report):
     """Compact aggregate tables for documentation. Full intervals stay in JSON."""
     lines = []
-    for mode, vertices in (("fast", 105), ("hires", 250)):
+    for mode in ("fast", "hires"):
         section = report[mode]
+        mesh = f" · {section['vertices']} vertices" if "vertices" in section else ""
         lines.extend([
-            f"### {mode.capitalize()} · {vertices} vertices · {section['paired_seeds']} paired seeds",
+            f"### {mode.capitalize()}{mesh} · {section['paired_seeds']} paired seeds",
             "",
             "| Method | Completed | Completion % [95% CI] | Yield | No-go | Recovered / slips "
             "| Stops | Peak N | FTP N·s | Raw RMSE N | Force RMSE N | QP ms |",
