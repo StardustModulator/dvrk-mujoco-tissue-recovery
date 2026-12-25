@@ -1,13 +1,75 @@
 """Observation-only task references for the anchored flap."""
 from __future__ import annotations
 
-from math import sin
+from math import exp, sin
 
 import numpy as np
 
-from ..contracts import RecoveryAction, RegimeEstimate
+from ..contracts import CBFCommand, RecoveryAction, RegimeEstimate, SafetyTier
 from .cbf_qp import CapsuleFixture, RobustISSfCBFQP
 from .safety_fsm import SafetySupervisor
+
+
+def _strip_qp():
+    """The same nominal geometry and isotropic engineering reserve for every QP."""
+    return RobustISSfCBFQP(
+        F_max=3.5, K_eff=155., eps_max=.35, strain_reserve_m=.0002,
+        alpha_force=3., issf_gain=2e-6,
+        fixtures=[CapsuleFixture([-.0036, -.021, .1124], [-.0036, .021, .1124], .0043)],
+        nogo_reserve_m=0.00050, fixture_dt_s=.01, registration_m=(0., 0., 0.))
+
+
+class RawBCFilter:
+    """Project the unmodified network action, with no task servo or recovery."""
+
+    def __init__(self):
+        self.qp = _strip_qp()
+
+    def __call__(self, obs, est, action):
+        return self.qp.solve(obs, est, action[:3], action[3])
+
+
+class ReactiveAdmittance:
+    """Force-threshold backoff and a single timed regrasp without a QP."""
+
+    def __init__(self):
+        self.home_z = None
+        self.regrasp_start = None
+
+    def __call__(self, obs, est, action):
+        x, y, z = obs.ee_pose[:3, 3]
+        if self.home_z is None:
+            self.home_z = z
+        if est.regime is RegimeEstimate.SLIP and self.regrasp_start is None:
+            self.regrasp_start = obs.timestamp
+        # A fixed detour around the nominal vessel, as in the demonstrations.
+        lateral = .00125 * exp(-((z - .1124) / .0035)**2)
+        jaw = action[3]
+        phase = RecoveryAction.TRACK_POLICY
+        retry = self.regrasp_start is not None
+        if retry and obs.timestamp - self.regrasp_start < .55:
+            elapsed = obs.timestamp - self.regrasp_start
+            phase = RecoveryAction.REGRASP
+            lateral = 0.
+            vz = np.clip(30. * (self.home_z + .0014 - z), -.02, .035)
+            jaw = .24 if elapsed < .35 else .038
+        else:
+            # Approach a modest extension. Above the soft force threshold
+            # reverse proportionally to excess load, even during a pull.
+            extension = obs.visual_edge.stretch_m if retry else self.home_z - z
+            target = .0055 if retry else .0072
+            vz = max(action[2], 20. * (extension - target))
+            if est.tension_hat_N > 1.4:
+                phase = RecoveryAction.COMPLIANT_UNLOAD
+                vz = max(vz, .01 * (est.tension_hat_N - 1.4))
+            if retry:
+                jaw = .038
+        velocity = np.clip([30. * (lateral - x), -24. * y, vz], -.035, .035)
+        return CBFCommand(
+            ee_vel_cmd=velocity, jaw_pos_cmd=jaw, cbf_active=False, slack_used=0.,
+            qp_status="no_qp", solve_time_ms=0., h_force=0., h_strain=0., h_nogo=0.,
+            safety_tier=SafetyTier.NOMINAL, recovery_action=phase,
+            retry_count=int(retry), auto_resume_locked=False)
 
 
 class StripController:
@@ -17,16 +79,7 @@ class StripController:
     HOLD_M = .0054
 
     def __init__(self, recovery: bool):
-        # Use the task's physical ceiling on the upper force bound. The
-        # slower force rate limits approach even before the bound is tight.
-        self.qp = RobustISSfCBFQP(
-            F_max=3.5, K_eff=155., eps_max=.35, strain_reserve_m=.0002,
-            alpha_force=3., issf_gain=2e-6,
-            # The capsule can be misregistered by 0.32 mm along world X.
-            # In addition to the nominal rate constraint, project closing
-            # motion through the 100 Hz sample and servo interpolation.
-            fixtures=[CapsuleFixture([-.0036, -.021, .1124], [-.0036, .021, .1124], .0043)],
-            nogo_reserve_m=.00035, fixture_dt_s=.01, registration_m=(.00032, 0., 0.))
+        self.qp = _strip_qp()
         self.supervisor = (SafetySupervisor(
             self.qp, recovery_time_s=.54, saturation_timeout_s=.20, occlusion_timeout_s=.70,
             regrasp_depth_m=.0014) if recovery else None)
@@ -37,6 +90,8 @@ class StripController:
             self.supervisor.operator_reset()
         self.previous = None
         self.retried = False
+        self.bowing = False
+        self.yielded = False
 
     def __call__(self, obs, est, action, *, unrecoverable_fault=False):
         # Infer lateral base motion from world FK and the Classic shaft
@@ -51,7 +106,7 @@ class StripController:
             previous, t = self.previous
             dt = obs.timestamp - t
             speed = (pivot - previous) / dt if dt > 0. else 0.
-        u = action[:3].copy()
+        u = np.array(action[:3], dtype=float)
         # Recenter after clearing the vessel and on the return approach.
         u[0] = -16. * obs.ee_pose[0, 3]
         u[1] = -22. * (y - self.center_y)
@@ -68,6 +123,15 @@ class StripController:
             # the original pinch to avoid chasing sub-pixel optical jitter.
             k = self.qp.stiffness(est, None)
             target = np.clip(2.25 / max(k, 1.), self.HOLD_M, .0105)
+            if self.supervisor is not None:
+                # A slope change can lag permanent damage. Once visible
+                # local elongation reaches 5%, limit working strain to 20%
+                # on every tissue type, including nominal tissue.
+                edge = obs.visual_edge
+                if not edge.occluded and (edge.local_strain or 0.) >= .05:
+                    self.bowing = True
+                if self.bowing:
+                    target = min(target, .20 * self.qp.rest_length_m)
             extension = self.home_z - obs.ee_pose[2, 3]
             u[2] = max(u[2], min(.01, 25. * (extension - target)))
         if est.regime is RegimeEstimate.OCCLUDED:
@@ -75,8 +139,15 @@ class StripController:
             # extension at a rate proportional to the force uncertainty.
             spare = est.strain_hat * self.qp.rest_length_m - self.HOLD_M
             u[2] = max(0., min(.018, 20. * spare, .015 * est.tension_uncertainty_N))
-        if est.regime is RegimeEstimate.YIELD_ONSET:
-            u[2] = max(0., u[2])
+        if self.supervisor is not None:
+            self.yielded |= est.regime is RegimeEstimate.YIELD_ONSET
+            if self.yielded:
+                # Retain the lower traction target after the warning clears.
+                # Positive Z unloads the strip. Keep the original pinch.
+                k = max(1., self.qp.stiffness(est, None))
+                relief = 20. * (est.tension_hat_N - 1.) / k
+                u[2] = max(u[2], np.clip(relief, -.005, .015))
+                jaw = .038
         mount = (0., speed, 0.)
         if self.supervisor is None:
             cmd = self.qp.solve(obs, est, u, jaw, v_mount=mount)

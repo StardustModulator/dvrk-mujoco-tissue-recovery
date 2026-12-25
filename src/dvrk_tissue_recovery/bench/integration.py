@@ -34,8 +34,7 @@ class TissueEnvironment:
             # Ad hoc experiments use the same protocol thresholds.
             self.requires_stop = (
                 (fault.visual_occlusion and fault.occlusion_duration_s > .70)
-                or (fault.wet_slip and fault.wet_slip_mu <= .05)
-                or (fault.stiffness_yield_shift and fault.young_scale >= 5.))
+                or (fault.wet_slip and fault.wet_slip_mu <= .05))
 
         self.env = DVRKTissueEnv(tissue_mode, fault_spec=fault, control_dt=1 / CONTROL_HZ, oracle=oracle)
         self.fault = fault
@@ -72,14 +71,24 @@ def estimator_factory(mode="fused_sensorless", *, seed=0):
 
 
 def controller_factory(method):
-    from ..control.strip import StripController
+    from ..control.strip import RawBCFilter, ReactiveAdmittance, StripController
 
-    return StripController(recovery=method != "cbf_no_recovery")
+    if method == "unconstrained_bc":
+        return None
+    if method == "raw_bc_cbf":
+        return RawBCFilter()
+    if method == "reactive_admittance":
+        return ReactiveAdmittance()
+    if method == "cbf_no_recovery":
+        return StripController(recovery=False)
+    if method in ("strip_rules_only", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
+        return StripController(recovery=True)
+    raise ValueError(f"Unknown controller method {method!r}")
 
 
 def run_integrated(n_seeds=100, seed=0, *, policy=None, duration_s=DURATION_S, tissue_mode="fast",
                    sensorless_mode="fused_sensorless"):
-    """Cross each mesh-local seed with all eight scenarios and five methods."""
+    """Cross each mesh-local seed with all eight scenarios and seven methods."""
     if policy is None:
         policy = ActionChunkedBC().fit(scripted_demos())
     factory = partial(TissueEnvironment, duration_s=duration_s, tissue_mode=tissue_mode)

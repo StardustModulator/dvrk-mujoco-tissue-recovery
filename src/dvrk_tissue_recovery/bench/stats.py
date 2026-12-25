@@ -7,18 +7,17 @@ from collections.abc import Iterable
 from operator import index
 
 import numpy as np
-from scipy.stats import beta, binomtest, wilcoxon
+from scipy.stats import binomtest, wilcoxon
 
 from ..contracts import EpisodeMetrics
 
 
-def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
-    """Two-sided exact binomial interval, including the all/none cases."""
+def wilson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float, float]:
+    """Two-sided Wilson score interval without continuity correction."""
     k, n = index(k), index(n)
     if not 0 <= k <= n or n == 0 or not 0 < alpha < 1:
         raise ValueError("Require 0 <= k <= n, n > 0 and 0 < alpha < 1")
-    low = 0. if not k else beta.ppf(alpha / 2, k, n - k + 1)
-    high = 1. if k == n else beta.ppf(1 - alpha / 2, k + 1, n - k)
+    low, high = binomtest(k, n).proportion_ci(confidence_level=1 - alpha, method="wilson")
     return float(low), float(high)
 
 
@@ -60,7 +59,7 @@ def paired_wilcoxon_or_mcnemar(a, b, *, binary=None) -> dict:
     if binary or (binary is None and bits):
         a_only, b_only = int(sum(x > y)), int(sum(y > x))
         discordant = a_only + b_only
-        p = binomtest(a_only, discordant).pvalue if discordant else 1.
+        p = binomtest(a_only, discordant, alternative="two-sided").pvalue if discordant else 1.
         return dict(test="mcnemar", n=len(x), a_only=a_only, b_only=b_only,
                     statistic=min(a_only, b_only), pvalue=float(p))
     # Drop zero differences before selecting the signed-rank null distribution.
@@ -142,6 +141,7 @@ COLUMNS = {
     "escalation_fpr_pct": "Escalation FPR (%)",
     "time_to_escalation_s": "Time to Tier 2 (s)",
     "time_to_safe_stop_s": "Time to safe stop (s)",
+    "nominal_force_rmse_N": "Nominal observer RMSE (N)",
     "force_rmse_N": "Force RMSE (N)",
     "median_qp_ms": "Median QP time (ms)",
 }
@@ -149,17 +149,19 @@ COLUMNS = {
 
 def _interval(values, *, percent=False, median=False):
     n = len(values)
-    if not n:
-        return dict(n=0, estimate=None, low=None, high=None)
     if percent:
         k = int(sum(values))
-        low, high = clopper_pearson_ci(k, n)
-        return dict(n=n, k=k, estimate=100 * k / n, low=100 * low, high=100 * high)
+        if not n:
+            return dict(n=0, k=0, estimate=None, lower=None, upper=None)
+        low, high = wilson_ci(k, n)
+        return dict(n=n, k=k, estimate=100 * k / n, lower=100 * low, upper=100 * high)
+    if not n:
+        return dict(n=0, estimate=None, lower=None, upper=None)
     if median:
         estimate, low, high = _percentile_ci(values, np.median, 2000, 0.05, 0)
     else:
         estimate, low, high = bootstrap_ci(values)
-    return dict(n=n, estimate=estimate, low=low, high=high)
+    return dict(n=n, estimate=estimate, lower=low, upper=high)
 
 
 def benchmark_table(episodes: Iterable[EpisodeMetrics]) -> list[dict]:
@@ -202,6 +204,8 @@ def benchmark_table(episodes: Iterable[EpisodeMetrics]) -> list[dict]:
                                                if "time_to_escalation_s" in e.extra]),
             "time_to_safe_stop_s": _interval([e.extra["time_to_safe_stop_s"] for e in positive
                                               if "time_to_safe_stop_s" in e.extra]),
+            "nominal_force_rmse_N": _interval([e.extra["nominal_force_rmse_N"] for e in group
+                                               if "nominal_force_rmse_N" in e.extra]),
             "force_rmse_N": _interval([e.force_rmse_N for e in group]),
             "median_qp_ms": _interval([e.median_qp_ms for e in group
                                        if e.extra.get("qp_solves", True)], median=True),
@@ -224,7 +228,7 @@ def format_markdown(episodes: Iterable[EpisodeMetrics]) -> str:
         cells = [row["scenario"], row["method"], str(row["episodes"])]
         for key in COLUMNS:
             m = row["metrics"][key]
-            cells.append("{estimate:.4g} [{low:.4g}, {high:.4g}] ({n})".format(**m)
+            cells.append("{estimate:.4g} [{lower:.4g}, {upper:.4g}] ({n})".format(**m)
                          if m["n"] else "—")
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)

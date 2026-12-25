@@ -42,7 +42,10 @@ def test_crtk_protocol_and_si_samples():
     obs = env.step()
     assert obs.timestamp == pytest.approx(env.dt)
     assert obs.visual_edge.timestamp == obs.timestamp
-    assert obs.joint_pos[2] == pytest.approx(START)
+    # The transmission can displace the measured slide a few microns at rest.
+    insertion = obs.joint_pos[2]
+    assert arm.setpoint_js()[0][2] == pytest.approx(START)
+    assert insertion == pytest.approx(START, abs=1e-5)
     assert obs.jaw_pos == pytest.approx(OPEN)
     assert obs.ee_vel.shape == (6,)
     for endpoint, n in ((arm, 6), (jaw, 1)):
@@ -65,10 +68,10 @@ def test_crtk_protocol_and_si_samples():
         np.testing.assert_allclose(cp[3], [0, 0, 0, 1])
         np.testing.assert_allclose(cp[:3, :3].T @ cp[:3, :3], np.eye(3), atol=1e-10)
         assert np.linalg.det(cp[:3, :3]) == pytest.approx(1.)
-    assert obs.ee_pose[2, 3] == pytest.approx(.1204)
-    assert arm.local_measured_cp()[0][2, 3] == pytest.approx(-.1204)
+    assert obs.ee_pose[2, 3] == pytest.approx(insertion + .0004)
+    assert arm.local_measured_cp()[0][2, 3] == pytest.approx(-insertion - .0004)
     obs.joint_pos[:] = 9
-    assert arm.measured_jp()[0][2] == pytest.approx(START)
+    assert arm.measured_jp()[0][2] == insertion
 
 
 def test_commands_are_applied_by_drives():
@@ -447,3 +450,26 @@ def test_cbf_completes_pull_past_vessel():
     assert pair["straight"]["min_clearance_mm"] < 0. < measured["min_clearance_mm"]
     assert measured["max_offset_mm"] > .7
     assert measured["stretch_mm"] > 10.
+
+
+def test_vessel_shift_is_3d_replayable_and_accepts_scalar_x():
+    from dvrk_tissue_recovery.sim.faults import BenchmarkFault, FaultInjector
+    from dvrk_tissue_recovery.sim.scene import build
+
+    model = build(tissue_mode="fast")
+    injector = FaultInjector(model)
+    nominal = model.geom_pos.copy()
+    selected = model.geom_matid == model.material("vessel").id
+    selected[model.geom("no_go").id] = True
+    for shift in [(.0002, -.0001, .0003), (-.001, .0005, -.0006)]:
+        for _ in range(2):
+            injector.reset(BenchmarkFault(vessel_shift_xyz_m=shift))
+            np.testing.assert_allclose(model.geom_pos[selected], nominal[selected] + shift)
+            np.testing.assert_array_equal(model.geom_pos[~selected], nominal[~selected])
+    injector.reset(BenchmarkFault(vessel_shift_m=.0002))
+    np.testing.assert_allclose(model.geom_pos[selected], nominal[selected] + [.0002, 0., 0.])
+    injector.reset(FaultSpec())
+    np.testing.assert_array_equal(model.geom_pos, nominal)
+    for bad in [(np.nan, 0., 0.), (0., 1.)]:
+        with pytest.raises(ValueError, match="vessel"):
+            injector.reset(BenchmarkFault(vessel_shift_xyz_m=bad))

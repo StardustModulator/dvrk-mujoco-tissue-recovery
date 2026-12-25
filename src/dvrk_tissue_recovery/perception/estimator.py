@@ -7,7 +7,7 @@ from dataclasses import replace
 from math import dist, hypot, isfinite, sqrt
 
 from ..contracts import CRTKObservation, EstimatorOutput, RegimeEstimate
-from .observer import CURRENT_STD_N, GeneralizedMomentumObserver
+from .observer import CURRENT_STD_N, TRANSMISSION_UNCERTAINTY_N, GeneralizedMomentumObserver
 
 
 def _visibility(obs: CRTKObservation) -> float:
@@ -18,56 +18,100 @@ def _visibility(obs: CRTKObservation) -> float:
 
 
 class _LoadingCurve:
-    """Compare local tangent stiffness with a fit to the elastic loading ramp."""
+    """Compare a recent tangent with the initial affine RLS loading curve.
 
-    _MIN_STIFFNESS_N_PER_M = 1.0
+    The intercept absorbs residual motor bias. A secant through zero, useful
+    for force fusion, can mask a change in the slope of a preloaded strip.
+    """
 
     def __init__(self, yield_extension_m: float) -> None:
-        # Scale the nominal fitting spans down for a shorter pre-yield ramp.
+        # The nominal stroke only sets the scale of the fitting spans.
         self._scale = min(1.0, yield_extension_m / 0.009)
-        self._samples: deque[tuple[float, float]] = deque()
+        self._samples: deque[tuple[float, float, float | None]] = deque()
         self.reset()
 
     def reset(self) -> None:
         self._samples.clear()
-        self._start = 0.0
-        self._window = 0.005 * self._scale
-        self._reference = self.softening = 0.0
+        self._start = 0.
+        self._n = 0
+        self._mean_x = self._mean_f = 0.
+        self._xx = self._sse = 0.
+        self._reference = self._reference_se = 0.
+        self._window = self._last_drop = 0.
+        self.softening = self.localization = 0.
 
-    def update(self, stretch: float, force: float) -> float:
-        # Work in displacement bins so a dwell cannot look like softening.
-        # Unloading starts a new curve. Allow small edge-tracking jitter.
+    def _fit_reference(self, x: float, force: float) -> None:
+        # Affine RLS in centered coordinates. The slope gain uses the
+        # accumulated displacement variance, independent of the force offset.
+        self._n += 1
+        dx, df = x - self._mean_x, force - self._mean_f
+        self._mean_x += dx / self._n
+        self._mean_f += df / self._n
+        if self._n == 1:
+            return
+        self._xx += dx * (x - self._mean_x)
+        gain = (x - self._mean_x) / self._xx
+        innovation = df - self._reference * dx
+        self._reference += gain * innovation
+        self._sse += innovation * (force - self._mean_f - self._reference * (x - self._mean_x))
+        if self._n < 5 or self._reference <= 0.:
+            return
+        noise = sqrt(max(0., self._sse) / (self._n - 2))
+        # Freeze early on a resolved ramp. Noisy currents need more travel
+        # in both fits, up to the usual 5 mm reference and 6 mm local span.
+        resolution_m = noise / self._reference
+        span = x - self._samples[0][0]
+        if span >= min(.005 * self._scale, max(.002 * self._scale, 12 * resolution_m)):
+            self._reference_se = noise / sqrt(self._xx)
+            self._window = min(.006 * self._scale, max(.0015 * self._scale, 20 * resolution_m))
+
+    def update(self, stretch: float, force: float, local_extension: float | None) -> None:
+        # Displacement bins exclude dwell. Ignore small edge-tracking jitter
+        # and start a new fit on unloading or loss of contact.
         samples = self._samples
-        if samples and stretch < samples[-1][0] - 0.0002:
+        if samples and stretch < samples[-1][0] - .0002:
             self.reset()
         if not samples:
             self._start = stretch
-        elif stretch < samples[-1][0] + 0.00005:
-            return self.softening
-        samples.append((stretch, force))
+        elif stretch < samples[-1][0] + .00005:
+            return
+        if not self._n:
+            # Track travel through cable breakaway without fitting it.
+            samples.clear()
+        samples.append((stretch, force, local_extension))
+        if not self._window:
+            if stretch - self._start >= .0015 * self._scale:
+                self._fit_reference(stretch, force)
+            return
 
-        # Skip the first 2 mm of motion when fitting the 5 mm reference
-        # ramp. Breakaway effort can otherwise look like high stiffness.
-        while len(samples) > 2 and stretch - samples[1][0] >= self._window:
+        while len(samples) > 4 and stretch - samples[1][0] >= self._window:
             samples.popleft()
-        if stretch - self._start < 0.007 * self._scale:
-            return 0.0
-        mean_x = sum(x for x, _ in samples) / len(samples)
-        tangent = sum((x - mean_x) * f for x, f in samples) / sum(
-            (x - mean_x) ** 2 for x, _ in samples
-        )
-        if not self._reference:
-            if tangent < self._MIN_STIFFNESS_N_PER_M:
-                return 0.0
-            self._reference = tangent
-            # Choose a shorter window for clean signals. Aim for a force
-            # rise of 20 residual standard deviations on the elastic ramp.
-            intercept = sum(f - tangent * x for x, f in samples) / len(samples)
-            rms = sqrt(sum((f - tangent * x - intercept) ** 2 for x, f in samples) / len(samples))
-            self._window = min(0.006 * self._scale, max(0.0015 * self._scale, 20 * rms / tangent))
-            return 0.0
-        self.softening = max(0.0, min(1.0, 1.0 - tangent / self._reference))
-        return self.softening
+        if len(samples) < 4 or stretch - samples[0][0] < self._window:
+            return
+        mean_x = sum(x for x, _, _ in samples) / len(samples)
+        mean_f = sum(f for _, f, _ in samples) / len(samples)
+        xx = sum((x - mean_x)**2 for x, _, _ in samples)
+        tangent = sum((x - mean_x) * (f - mean_f) for x, f, _ in samples) / xx
+        sse = sum((f - mean_f - tangent * (x - mean_x))**2 for x, f, _ in samples)
+        tangent_se = sqrt(sse / ((len(samples) - 2) * xx))
+        drop = self._reference - tangent
+        # Use the relative difference between the two slopes. Require a
+        # resolved decrease on two successive advances, at any absolute load.
+        score = 0.
+        error = hypot(self._reference_se, tangent_se)
+        if drop > 3 * error:
+            score = min(1., 2 * (drop - error) / (self._reference + max(0., tangent)))
+        self.softening = min(self._last_drop, score)
+        self._last_drop = score
+
+        # Independent RGB evidence when the current is too noisy to resolve
+        # the tangent. The visible bite must elongate faster than the whole
+        # strip over the same loading window, approaching its bulk strain.
+        self.localization = 0.
+        if local_extension is not None and all(local is not None for _, _, local in samples):
+            local_slope = sum((x - mean_x) * local for x, _, local in samples) / xx
+            if local_slope > 1.:
+                self.localization = min(1., local_extension / stretch)
 
 
 class _GraspTracker:
@@ -77,7 +121,6 @@ class _GraspTracker:
         if rest_length_m <= 0 or yield_strain <= 0:
             raise ValueError("Expected positive rest length and yield strain")
         self.rest_length_m = rest_length_m
-        self.yield_strain = yield_strain
         self._curve = _LoadingCurve(rest_length_m * yield_strain)
         self.reset()
 
@@ -187,11 +230,15 @@ class _GraspTracker:
                 self._curve.reset()
             else:
                 if not sampled or edge.capture_timestamp_s == obs.timestamp:
-                    self._curve.update(stretch, force)
-                if strain >= self.yield_strain:
-                    yielding = self._curve.softening * visibility
-                if edge.local_strain is not None and edge.local_strain >= .59:
-                    yielding = visibility
+                    local = edge.local_strain
+                    # Put both dimensionless strains on the same length scale.
+                    local_extension = None if local is None else local * self.rest_length_m
+                    self._curve.update(stretch, force, local_extension)
+                    # Retain the gross visual distortion warning only on
+                    # measured contours, never on extrapolated positions.
+                    if local is not None and local >= .59:
+                        self._curve.localization = 1.
+                yielding = max(self._curve.softening, self._curve.localization) * visibility
                 # A fresh pinch or static hold has no resolved loading slope.
                 # Retain the intact-grasp classification until evidence arrives.
                 regime = RegimeEstimate.YIELD_ONSET if yielding >= 0.7 else RegimeEstimate.ELASTIC
@@ -219,6 +266,7 @@ class RecursiveLeastSquares:
     def reset(self) -> None:
         self.K_hat = self.initial_stiffness
         self.P = self.INITIAL_VARIANCE
+        self.bias_sensitivity_per_m = 0.
         self._innovations: deque[float] = deque(maxlen=4)
         self.mismatch_N = 0.
 
@@ -239,6 +287,8 @@ class RecursiveLeastSquares:
             self._innovations.clear()
         gain = predicted * stretch_m / (variance_N2 + predicted * stretch_m**2)
         self.K_hat = max(1., self.K_hat + gain * innovation)
+        # Propagate a common 1 N offset through the same realized gains.
+        self.bias_sensitivity_per_m += gain * (1. - stretch_m * self.bias_sensitivity_per_m)
         self.P = (1. - gain * stretch_m) * predicted
 
 
@@ -280,11 +330,19 @@ class SensorlessMultimodalEstimator:
         self._tracker.reset()
         self.rls.reset()
         self._last_frame = None
+        self._last_motion: float | None = None
         self._efforts: deque[tuple[float, float, float]] = deque()
         self._started = False
         self._visible = False
         if self._oracle is not None:
             self._oracle.reset()
+
+    @property
+    def last_nominal_tension_N(self) -> float:
+        """Causal motor baseline before bias correction or RGB fusion."""
+        if self.mode in ("rgb_only", "oracle_dv5"):
+            return 0.
+        return self.observer.last_nominal_tension_N
 
     def update(self, obs: CRTKObservation) -> EstimatorOutput:
         edge = obs.visual_edge
@@ -326,6 +384,9 @@ class SensorlessMultimodalEstimator:
                                       use_vision=self.mode != "motor_only")
         if not result.contact_detected:
             self._efforts.clear()
+            self._last_motion = None
+        elif abs(obs.joint_vel[2]) > .001:
+            self._last_motion = obs.timestamp
         # Rectify after the same signed time average used for fusion.
         motor = max(0., signed) if result.contact_detected else 0.
         if self.mode == "motor_only":
@@ -343,7 +404,12 @@ class SensorlessMultimodalEstimator:
         x = max(0., edge.stretch_m)
         if (self.mode == "fused_sensorless" and fresh and continuous
                 and result.contact_detected and result.regime == RegimeEstimate.ELASTIC):
-            self.rls.update(x, signed, max(.01, motor_width / 2)**2)
+            # After a stroke, successive frames share a static friction
+            # offset. Reduce their information over several camera frames
+            # without discarding a sustained change in measured effort.
+            hold = 0. if self._last_motion is None else obs.timestamp - self._last_motion
+            variance = max(.01, motor_width / 2)**2 * (1. + min(5., hold / .05)**2)
+            self.rls.update(x, signed, variance)
 
         # Combine inverse variances, including uncertainty in K and a model
         # discrepancy floor for the changing shape of the loaded flap.
@@ -374,7 +440,12 @@ class SensorlessMultimodalEstimator:
             # shrinking the allowance as the fit resolves or motion stops.
             motion = min(1., abs(obs.joint_vel[2]) / .008)
             unresolved = min(1., self.rls.P / self.rls.INITIAL_VARIANCE)
-            width = hypot(width, (1 - weight) * CURRENT_STD_N * motion * unresolved)
+            # The fitted optical stiffness shares the motor's systematic
+            # offset. Include its covariance with the direct motor reading,
+            # whose own mismatch variance is already in motor_width.
+            shared = (1 - weight) * x * self.rls.bias_sensitivity_per_m
+            correlated = TRANSMISSION_UNCERTAINTY_N * sqrt(shared * (shared + 2 * weight))
+            width = hypot(width, (1 - weight) * CURRENT_STD_N * motion * unresolved, correlated)
         return replace(result, tension_hat_N=force, tension_uncertainty_N=width,
                        K_hat_N_per_m=self.rls.K_hat, stiffness_variance=self.rls.P,
                        motor_weight=weight, rgb_weight=1 - weight)

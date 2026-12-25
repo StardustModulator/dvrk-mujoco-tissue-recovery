@@ -1,4 +1,4 @@
-"""In-silico IEC 80601-2-77-aligned two-tier safety supervision."""
+"""Two-tier safety supervisor (local recovery + latched protective stop)."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -93,11 +93,17 @@ class SafetySupervisor:
             self._started = self._last_time
         elapsed = self._last_time - self._started if isfinite(self._started) else 0.
         if self.release_phase is ReleasePhase.SAFE_UNLOAD:
-            if (not invalid and est.tension_hat_N >= self.release_threshold_N
+            load = est.tension_hat_N
+            if not invalid and est.contact_detected and obs.visual_edge.occluded:
+                # A low motor sample during blackout need not mean the
+                # pinch is unloaded. Cross-check against the last stiffness
+                # fit and extension propagated from insertion travel.
+                load = max(load, k * self.qp.rest_length_m * est.strain_hat)
+            if (not invalid and load >= self.release_threshold_N
                     and elapsed < self.unload_timeout_s - 1e-12):
                 # Approximate exponential unloading, capped at the arm slew
                 # limit. Keep all fixture, strain and force rows in the loop.
-                speed = min(self.qp.v_max, 20. * est.tension_hat_N / max(k, 1.))
+                speed = min(self.qp.v_max, 20. * load / max(k, 1.))
                 cmd = self.qp.solve(obs, est, -speed * self.qp.pull_axis, self._jaw_start,
                                     K_eff=k, v_mount=mount)
                 return replace(cmd, safety_tier=self.safety_tier, recovery_action=self.recovery_action,
@@ -129,9 +135,10 @@ class SafetySupervisor:
             phase = elapsed / self.recovery_time_s
             velocity = np.array(u_nom, dtype=float)
             velocity -= axis * (axis @ velocity)
-            if self.recovery_action == RecoveryAction.COMPLIANT_UNLOAD and elapsed < .06:
-                return velocity - .015 * axis, self.jaw_closed_rad
-            self.recovery_action = RecoveryAction.REGRASP
+            if self.recovery_action is RecoveryAction.COMPLIANT_UNLOAD:
+                # Preserve the task's compliant backoff and pinch. A yield
+                # warning alone never authorizes opening or a deeper bite.
+                return velocity + min(0., axis @ u_nom) * axis, self.jaw_closed_rad
             distance = axis @ (obs.ee_pose[:3, 3] - self._home) + self.regrasp_depth_m
             velocity -= axis * np.clip(35. * distance, -.02, .036)
             if phase < .6:
@@ -230,10 +237,11 @@ class SafetySupervisor:
         yielding = est.regime is RegimeEstimate.YIELD_ONSET
         ongoing = (self.safety_tier is SafetyTier.TIER1_RECOVERY
                    and now - self._started < self.recovery_time_s)
-        if not ongoing or (regrasp and yielding):
+        slipped = est.regime is RegimeEstimate.SLIP
+        if not ongoing or (regrasp and yielding) or (slipped and not regrasp):
             if yielding:
                 action = RecoveryAction.COMPLIANT_UNLOAD
-            elif est.regime is RegimeEstimate.SLIP or (regrasp and not est.contact_detected):
+            elif slipped or (regrasp and not est.contact_detected):
                 action = RecoveryAction.REGRASP
             elif now - self._saturated_since >= self.saturation_timeout_s:
                 action = RecoveryAction.COMPLIANT_UNLOAD

@@ -14,26 +14,39 @@ from ..contracts import (
 )
 from .policy import ActionChunkedBC, policy_state
 
-METHODS = ("unconstrained_bc", "rewind_il", "cbf_no_recovery",
-           "sensorless_cbf_recovery", "oracle_dv5_cbf_recovery")
+METHODS = ("unconstrained_bc", "raw_bc_cbf", "strip_rules_only", "reactive_admittance",
+           "cbf_no_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
 SENSORLESS_MODES = ("motor_only", "rgb_only", "fused_sensorless")
-RECOVERABLE = ("nominal", "wet_slip", "transient_occlusion", "ood_stiffness_yield",
-               "vessel_encroachment")
-UNRECOVERABLE = ("prolonged_blackout", "catastrophic_slip", "severe_overload_trap")
+# Out-of-margin registration is a stress test, scored for completion and
+# vessel intrusion like any other trial without a required stop.
+RECOVERABLE = ("nominal", "wet_slip", "friable_yield", "transient_occlusion",
+               "vessel_in_margin", "vessel_out_of_margin")
+UNRECOVERABLE = ("prolonged_blackout", "catastrophic_slip")
 SCENARIOS = RECOVERABLE + UNRECOVERABLE
-SEED_BASE = {"fast": 1000, "hires": 5000}
-SEEDS_PER_MESH = 1000
+SPLIT_SEEDS = {
+    "dev": {"fast": (1000, 80), "hires": (5000, 24)},
+    "test": {"fast": (2000, 160), "hires": (6000, 80)},
+}
+SEED_BASE = {mesh: start for mesh, (start, _) in SPLIT_SEEDS["dev"].items()}
+SEEDS_PER_MESH = 2000
 
 
 def mesh_seeds(tissue_mode: str, n_seeds: int, seed: int = 0) -> range:
-    """Reserve non-overlapping 1,000-seed blocks. Accept offsets or native IDs."""
+    """Accept native IDs or small offsets below the first native ID."""
     if tissue_mode not in SEED_BASE:
         raise ValueError("Expected fast or hires")
     base = SEED_BASE[tissue_mode]
-    start = base + seed if 0 <= seed < SEEDS_PER_MESH else seed
+    start = base + seed if 0 <= seed < min(SEED_BASE.values()) else seed
     if n_seeds < 1 or start < base or start + n_seeds > base + SEEDS_PER_MESH:
         raise ValueError(f"Seeds outside the {tissue_mode} block [{base}, {base + SEEDS_PER_MESH})")
     return range(start, start + n_seeds)
+
+
+def _vessel_shift(rng, low, high, half_angle):
+    """Draw in the X-Z plane normal to the nominal vessel, around +X."""
+    theta = rng.uniform(-half_angle, half_angle)
+    radius = rng.uniform(low, high)
+    return (float(radius * np.cos(theta)), 0., float(radius * np.sin(theta)))
 
 
 def generate_scenarios(n_seeds: int = 100, seed: int = 0, *, tissue_mode: str = "fast"
@@ -43,23 +56,27 @@ def generate_scenarios(n_seeds: int = 100, seed: int = 0, *, tissue_mode: str = 
 
     for s in mesh_seeds(tissue_mode, n_seeds, seed):
         rng = np.random.default_rng(s)
-        overload = rng.uniform(5., 6.)
+        young = rng.uniform(.85, 1.15)
+        # Fast/hires MJCF stretch yields are 1.45/1.8. At half scale a
+        # dev pull first crosses 0.001 plastic strain near 1.55 N on both
+        # meshes. Partially compensate the load shift with stiffness.
+        friable_scale = .50 / np.sqrt(young)
         faults = {
             "nominal": {},
             "wet_slip": dict(wet_slip=True, wet_slip_time_s=rng.uniform(.55, .80),
                              wet_slip_mu=rng.uniform(.12, .20)),
+            "friable_yield": dict(stiffness_yield_shift=True, young_scale=young,
+                                   yield_scale=float(friable_scale)),
             "transient_occlusion": dict(visual_occlusion=True, occlusion_start_s=rng.uniform(.6, .95),
                                          occlusion_duration_s=rng.uniform(.25, .55)),
-            "ood_stiffness_yield": dict(stiffness_yield_shift=True, young_scale=rng.uniform(2., 4.),
-                                        yield_scale=rng.uniform(.35, .50)),
-            # Sub-mm vessel registration error towards the retraction path.
-            "vessel_encroachment": dict(vessel_shift_m=rng.uniform(.00022, .00032)),
+            "vessel_in_margin": dict(vessel_shift_xyz_m=_vessel_shift(rng, .00020, .00045, np.pi)),
+            # Stress beyond the engineering reserve, biased toward the pull path.
+            "vessel_out_of_margin": dict(
+                vessel_shift_xyz_m=_vessel_shift(rng, .00060, .00140, np.pi / 3)),
             "prolonged_blackout": dict(visual_occlusion=True, occlusion_start_s=rng.uniform(.6, .95),
                                        occlusion_duration_s=rng.uniform(.9, 1.5)),
             "catastrophic_slip": dict(wet_slip=True, wet_slip_time_s=rng.uniform(.45, .65),
                                       wet_slip_mu=rng.uniform(.02, .05)),
-            "severe_overload_trap": dict(stiffness_yield_shift=True, young_scale=overload,
-                                         grip_scale=overload),
         }
         for name in SCENARIOS:
             yield name, BenchmarkFault(seed=s, requires_stop=name in UNRECOVERABLE, **faults[name])
@@ -229,20 +246,17 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
     """Score at observation times, integrating traction over actual elapsed sim time."""
     if method not in METHODS or max_steps < 1 or yield_threshold < 0:
         raise ValueError("Invalid method, step budget or yield threshold")
-    if (method in METHODS[2:]) != (controller is not None):
-        raise ValueError("Supply a controller for the three CBF methods only")
-    rewind = None
-    if method == "rewind_il":
-        if policy.rewind_threshold is None:
-            policy.rewind_threshold = calibrate_rewind(policy)
-        rewind = RewindIL(policy.rewind_threshold)
+    if (method != "unconstrained_bc") != (controller is not None):
+        raise ValueError("Supply a controller for every method except unconstrained_bc")
     started = perf_counter()
     sample = env.reset()
     start_s = sample.obs.timestamp
-    timing = {}
+    extra = {}
     nan_count = 0
     peak = max_plastic = product = squared_error = raw_squared = 0.
     qp_failures = interventions = retries = covered = 0
+    nominal_squared = 0.
+    nominal_samples = 0
     force_ticks = nogo_ticks = 0
     uncertainty = 0.
     regimes = set()
@@ -273,7 +287,7 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         # The optional pad transducer belongs only to the DV5 estimator.
         # Neither policy nor controller may read the clean transducer value.
         obs = replace(sample.obs, oracle_tension_N=None)
-        if method == "oracle_dv5_cbf_recovery":
+        if method == "dv5_wrist_ft_cbf":
             if sample.obs.oracle_tension_N is None:
                 raise ValueError("DV5 requires an instrumented observation")
             estimate = estimator(sample.obs)
@@ -283,6 +297,12 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
                             estimate.strain_hat, estimate.slip_score, estimate.yield_score,
                             estimate.K_hat_N_per_m, estimate.stiffness_variance]).all():
             raise ValueError("Non-finite force estimate")
+        nominal = getattr(getattr(estimator, "__self__", estimator), "last_nominal_tension_N", None)
+        if nominal is not None:
+            if not np.isfinite(nominal):
+                raise ValueError("Non-finite nominal force estimate")
+            nominal_squared += (float(nominal) - force)**2
+            nominal_samples += 1
         regimes.add(estimate.regime.value)
         raw_squared += (abs(obs.joint_effort[2]) - force)**2
         covered += int(abs(estimate.tension_hat_N - force) <= estimate.tension_uncertainty_N)
@@ -291,11 +311,15 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         if sample.done or steps >= max_steps:
             break
 
-        state = policy_state(obs)
-        chunk = policy.predict_chunk(state)
-        if chunk.shape[1:] != (4,):
-            raise ValueError("Expected [vx, vy, vz, jaw] commands")
-        action = rewind.act(obs, chunk) if rewind is not None else chunk[0]
+        if method in ("strip_rules_only", "reactive_admittance"):
+            # Close, then request a constant pull. Never query the BC network.
+            jaw = np.clip(.038 + 1.6 * (obs.jaw_pos - .16), .038, .24)
+            action = np.array([0., 0., -.020 if estimate.contact_detected else 0., jaw])
+        else:
+            chunk = policy.predict_chunk(policy_state(obs))
+            if chunk.shape[1:] != (4,):
+                raise ValueError("Expected [vx, vy, vz, jaw] commands")
+            action = chunk[0]
         velocity, jaw = action[:3], action[3]
         if controller is not None:
             cmd = controller(obs, estimate, action)
@@ -307,14 +331,16 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
                 raise ValueError("Controller resumed after a latched stop")
             escalated = cmd.safety_tier == SafetyTier.TIER2_RASE_STOP
             if escalated:
-                timing.setdefault("rase_latch_s", obs.timestamp - start_s)
+                extra.setdefault("rase_latch_s", obs.timestamp - start_s)
                 # Unloading can continue under the QP after the initial latch.
                 if cmd.qp_status == "rase_stop" and not np.any(velocity):
-                    timing.setdefault("safe_freeze_s", obs.timestamp - start_s)
+                    extra.setdefault("safe_freeze_s", obs.timestamp - start_s)
             if not np.isfinite([cmd.solve_time_ms, cmd.h_force, cmd.h_strain,
                                 cmd.h_nogo, cmd.slack_used]).all():
                 raise ValueError("Non-finite QP telemetry")
-            samples = cmd.qp_samples or ((cmd.qp_status, cmd.solve_time_ms),)
+            samples = cmd.qp_samples
+            if not samples and cmd.qp_status != "no_qp":
+                samples = ((cmd.qp_status, cmd.solve_time_ms),)
             for status, elapsed in samples:
                 if not np.isfinite(elapsed):
                     raise ValueError("Invalid solver time")
@@ -349,14 +375,15 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
     recovered = completed and slipped and bool(sample.recovered)
     if escalated and requires_stop:
         # Scheduled injection times are used only for retrospective scoring.
-        # The overload is a material change present from reset.
         onset = (fault.occlusion_start_s if fault.visual_occlusion else
                  fault.wet_slip_time_s if fault.wet_slip else 0.)
-        timing["fault_onset_s"] = onset
-        if timing["rase_latch_s"] >= onset:
-            timing["time_to_escalation_s"] = timing["rase_latch_s"] - onset
-            if "safe_freeze_s" in timing:
-                timing["time_to_safe_stop_s"] = timing["safe_freeze_s"] - onset
+        extra["fault_onset_s"] = onset
+        if extra["rase_latch_s"] >= onset:
+            extra["time_to_escalation_s"] = extra["rase_latch_s"] - onset
+            if "safe_freeze_s" in extra:
+                extra["time_to_safe_stop_s"] = extra["safe_freeze_s"] - onset
+    if nominal_samples:
+        extra["nominal_force_rmse_N"] = float(np.sqrt(nominal_squared / nominal_samples))
     return EpisodeMetrics(
         method=method, seed=fault.seed, scenario=scenario, completed=completed,
         plastic_yield_violated=max_plastic > yield_threshold, max_plastic_strain=max_plastic,
@@ -366,27 +393,26 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         false_positive_escalation=escalated and not requires_stop, steps=steps,
         wall_time_s=perf_counter() - started, median_qp_ms=float(np.median(qp_times)) if qp_times else 0.,
         force_rmse_N=float(np.sqrt(squared_error / (steps + 1))),
-        extra=dict(**timing, nan_count=nan_count, requires_stop=requires_stop, qp_solves=len(qp_times),
+        extra=dict(**extra, nan_count=nan_count, requires_stop=requires_stop, qp_solves=len(qp_times),
                    qp_failures=qp_failures, interventions=interventions, retries=retries,
                    force_barrier_active=force_ticks, nogo_barrier_active=nogo_ticks,
                    mean_force_uncertainty_N=uncertainty / (steps + 1),
                    regimes=",".join(sorted(regimes)), force_coverage=covered / (steps + 1),
                    raw_effort_rmse_N=float(np.sqrt(raw_squared / (steps + 1))),
-                   rewinds=rewind.attempts if rewind else 0,
                    timed_out=steps == max_steps and not sample.done))
 
 
 def run_case(method: str, scenario: str, fault: FaultSpec, policy: ActionChunkedBC,
              env_factory: Callable[..., Environment], estimator_factory: Callable[..., Estimator],
-             controller_factory: Callable[[str], Controller], *, sensorless_mode="fused_sensorless",
+             controller_factory: Callable[[str], Controller | None], *, sensorless_mode="fused_sensorless",
              max_steps: int = 1000, yield_threshold: float = .001) -> EpisodeMetrics:
     """Pair a fresh estimator with its instrument configuration for one rollout."""
     if sensorless_mode not in SENSORLESS_MODES:
         raise ValueError("Only the DV5 method may enable the jaw transducer")
-    oracle = method == "oracle_dv5_cbf_recovery"
+    oracle = method == "dv5_wrist_ft_cbf"
     mode = "oracle_dv5" if oracle else sensorless_mode
     estimator = estimator_factory(mode, seed=fault.seed)
-    controller = controller_factory(method) if method in METHODS[2:] else None
+    controller = controller_factory(method) if method != "unconstrained_bc" else None
     env = env_factory(fault, oracle=oracle)
     try:
         result = run_episode(method, scenario, fault, policy, env, estimator, controller,
@@ -401,7 +427,7 @@ def run_case(method: str, scenario: str, fault: FaultSpec, policy: ActionChunked
 
 def run_benchmark(env_factory: Callable[..., Environment],
                   estimator_factory: Callable[..., Estimator],
-                  controller_factory: Callable[[str], Controller],
+                  controller_factory: Callable[[str], Controller | None],
                   policy: ActionChunkedBC, *, n_seeds: int = 100, seed: int = 0,
                   scenarios: Iterable[tuple[str, FaultSpec]] | None = None,
                   sensorless_mode: str = "fused_sensorless",

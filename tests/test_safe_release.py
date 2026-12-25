@@ -17,15 +17,17 @@ def _trial(policy, safe, monkeypatch):
     try:
         obs = env.reset()
         estimate = estimator_factory()
+        # Preload both trials identically before testing the stop under high tension.
+        loader = StripController(recovery=False)
         control = StripController(recovery=True)
         loading = []
         for _ in range(120):
             assert obs.oracle_tension_N is None
             est = estimate(obs)
-            cmd = control(obs, est, policy.act(obs))
+            cmd = loader(obs, est, policy.act(obs))
             assert cmd.qp_status == "optimal" and cmd.safety_tier is SafetyTier.NOMINAL
             assert cmd.h_force == pytest.approx(
-                control.qp.F_max - est.tension_hat_N - cmd.tension_uncertainty_N)
+                loader.qp.F_max - est.tension_hat_N - cmd.tension_uncertainty_N)
             if est.contact_detected:
                 assert env.evaluator.traction_N <= est.tension_hat_N + cmd.tension_uncertainty_N
             loading.append(cmd)
@@ -39,6 +41,7 @@ def _trial(policy, safe, monkeypatch):
         assert np.ptp([c.tension_uncertainty_N for c in loading]) > 0.
         ev = env.evaluator
         preload = ev.traction_N
+        pinch = env.arm.jaw.setpoint_js()[0][0]  # Plant clips commands to the pinch range.
         assert ev.grasped and 2. <= preload <= 2.5
         assert not ev.plastic_yield_violated
 
@@ -67,7 +70,7 @@ def _trial(policy, safe, monkeypatch):
                 if cmd.release_phase is ReleasePhase.SAFE_UNLOAD:
                     assert not jaws and ev.grasped
                     assert cmd.qp_status == "optimal" and velocity[2] > 0.
-                    assert jaw == loading[-1].jaw_pos_cmd
+                    assert jaw == pinch
                     guarded |= cmd.nogo_barrier_active
                     unload_ticks += 1
                 else:

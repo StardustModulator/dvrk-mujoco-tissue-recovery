@@ -17,6 +17,7 @@ class BenchmarkFault(FaultSpec):
     requires_stop: bool = False
     vessel_shift_m: float = 0.
     grip_scale: float = 1.
+    vessel_shift_xyz_m: tuple[float, float, float] = (0., 0., 0.)
 
 
 class FaultInjector:
@@ -33,7 +34,7 @@ class FaultInjector:
         # Keep the visible vascular tree registered with its exclusion zone.
         self._vessel = np.flatnonzero(model.geom_matid == model.material("vessel").id)
         self._vessel = np.append(self._vessel, model.geom("no_go").id)
-        self._vessel_x = model.geom_pos[self._vessel, 0].copy()
+        self._vessel_pos = model.geom_pos[self._vessel].copy()
         self.reset(spec)
 
     def reset(self, spec: FaultSpec) -> None:
@@ -45,8 +46,12 @@ class FaultInjector:
         young = spec.young_scale if spec.stiffness_yield_shift else 1.
         yield_scale = spec.yield_scale if spec.stiffness_yield_shift else 1.
         grip = getattr(spec, "grip_scale", 1.)
-        shift = getattr(spec, "vessel_shift_m", 0.)
-        if not isfinite(shift):
+        shift = np.array(getattr(spec, "vessel_shift_xyz_m", (0., 0., 0.)), dtype=float)
+        if shift.shape != (3,):
+            raise ValueError("Expected a 3D vessel displacement")
+        # Legacy scalar displacement adds a translation along world X.
+        shift[0] += getattr(spec, "vessel_shift_m", 0.)
+        if not np.isfinite(shift).all():
             raise ValueError("Expected a finite vessel displacement")
         if not all(isfinite(x) and x > 0 for x in (young, yield_scale, grip)):
             raise ValueError("Material scales must be positive and finite")
@@ -55,7 +60,7 @@ class FaultInjector:
         self._visible = None
         self._wet = False
         m = self._model
-        m.geom_pos[self._vessel, 0] = self._vessel_x + shift
+        m.geom_pos[self._vessel] = self._vessel_pos + shift
         # High-friction sticking is a proxy for an adherent bite. The jaws
         # remain free to release, with no weld or artificial grasp constraint.
         m.flex_friction[0, 0] = self._mu * grip

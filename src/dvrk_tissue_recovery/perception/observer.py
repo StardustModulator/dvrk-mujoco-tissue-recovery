@@ -10,6 +10,8 @@ from ..contracts import CRTKObservation
 
 # Insertion current readout, expressed as equivalent axial force.
 CURRENT_STD_N = .89
+# Separate allowance for uncertain friction, cable history and seal drag.
+TRANSMISSION_UNCERTAINTY_N = .60
 
 
 class TractionEstimate(NamedTuple):
@@ -25,9 +27,10 @@ class GeneralizedMomentumObserver:
     gravity, viscous and centripetal effort, minus dp/dt. Filter that balance
     *before* enforcing nonnegative traction so opposite noise excursions can cancel.
 
-    Defaults approximate the inverted, gravity-compensated bench with a small
-    compensation error. A sustained motor bias is indistinguishable from load
-    on this channel. The uncertainty floor budgets for that ambiguity.
+    All coefficients, including the transmission losses, are fixed nominal
+    bench calibrations. Only an additive residual bias is learned, from
+    open-jaw observations. Once grasping, bias and load are unidentifiable.
+    The nominal estimate remains available with either adaptation setting.
     """
 
     def __init__(
@@ -38,6 +41,7 @@ class GeneralizedMomentumObserver:
         gravity_compensation: float = 0.98,
         time_constant_s: float = 0.010,
         bias_bound_N: float = 1.0,
+        adaptive: bool = True,
     ) -> None:
         if mass_kg <= 0 or time_constant_s <= 0 or bias_bound_N < 0:
             raise ValueError("Expected positive mass and filter time and a nonnegative bias bound")
@@ -46,6 +50,7 @@ class GeneralizedMomentumObserver:
         self.gravity_compensation = gravity_compensation
         self.time_constant_s = time_constant_s
         self.bias_bound_N = bias_bound_N
+        self.adaptive = adaptive
         self.reset()
 
     def reset(self) -> None:
@@ -54,6 +59,8 @@ class GeneralizedMomentumObserver:
         self._radius = 0.0
         self._cable = 0.0
         self._residual = 0.0
+        self._bias_N = 0.0
+        self.last_nominal_tension_N: float = 0.0
         self._innovation_sq = 0.0
         self._direction = 0
         self._reversal = 0.0
@@ -62,10 +69,10 @@ class GeneralizedMomentumObserver:
     @property
     def signed_tension_N(self) -> float:
         """Unrectified signal for regression without a positive noise bias."""
-        return -self._residual
+        return self._bias_N - self._residual
 
     def _transmission(self, travel: float | None, speed: float) -> float:
-        """Insertion losses in N, driven by measured encoder travel (metres).
+        """Nominal insertion losses in N, driven by measured travel (metres).
 
         The Dahl state approaches the direction of motion over 0.25 mm of
         cable take-up. A stop retains preload, while Coulomb and seal drag
@@ -110,6 +117,18 @@ class GeneralizedMomentumObserver:
             )
             self._innovation_sq += (1 - exp(-dt / 0.08)) * (innovation**2 - self._innovation_sq)
             self._reversal *= exp(-dt / 0.12)
+            if self.adaptive:
+                if obs.jaw_pos >= .18:
+                    # Open jaws cannot pull the strip. Track the signed offset
+                    # over many current samples, bounding the correction in N.
+                    gain = 1 - exp(-dt / .20)
+                    bias = self._bias_N + gain * (self._residual - self._bias_N)
+                    self._bias_N = max(-self.bias_bound_N, min(self.bias_bound_N, bias))
+                else:
+                    # Never fit away sustained traction. Slowly forget an
+                    # increasingly stale free-space calibration under load.
+                    self._bias_N *= exp(-dt / 3.)
+        self.last_nominal_tension_N = max(0., -self._residual)
         self._radius = radius
         self._time = obs.timestamp
         self._momentum = momentum
@@ -131,10 +150,11 @@ class GeneralizedMomentumObserver:
         # The 0.89 N current readout noise is already in the CRTK effort.
         # Budget roughly two filtered standard deviations, inflating the
         # interval for innovation power above that nominal readout variance.
-        width = hypot(self.bias_bound_N, 1.2 * sqrt(max(0., self._innovation_sq - CURRENT_STD_N**2)))
+        excess = sqrt(max(0., self._innovation_sq - CURRENT_STD_N**2))
+        width = hypot(self.bias_bound_N, TRANSMISSION_UNCERTAINTY_N, 1.2 * excess)
         width += 0.75 * self._reversal + min(1.0, 80.0 * drift_m)
         # Only the component opposing retraction can tension the anchored flap.
-        return TractionEstimate(max(0., -self._residual), width)
+        return TractionEstimate(max(0., self.signed_tension_N), width)
 
 
 DisturbanceObserver = GeneralizedMomentumObserver

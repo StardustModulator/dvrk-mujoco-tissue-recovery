@@ -24,7 +24,7 @@ class RegimeEstimate(str, Enum):
 
 
 class SafetyTier(str, Enum):
-    """In-silico IEC 80601-2-77-aligned two-tier safety state."""
+    """State of the two-tier safety supervisor (local recovery + latched protective stop)."""
 
     NOMINAL = "nominal"
     TIER1_RECOVERY = "tier1_recovery"
