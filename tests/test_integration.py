@@ -86,10 +86,18 @@ def test_five_way_wet_slip(policy, tmp_path):
 
 
 def test_balanced_disjoint_cases():
-    cases = list(paired_cases(102, 1000))
-    assert [name for name, _ in cases] == list(SCENARIOS) * 17
-    assert [s.seed for _, s in cases] == list(range(1000, 1102))
+    cases = list(paired_cases(104, 1000))
+    assert [name for name, _ in cases] == list(SCENARIOS) * 13
+    assert [s.seed for _, s in cases] == list(range(1000, 1104))
     assert cases[:24] == list(paired_cases(24, 1000))
+    hires = list(paired_cases(24, 5000, tissue_mode="hires"))
+    fast_seeds, hires_seeds = ([s.seed for _, s in pairs] for pairs in (cases, hires))
+    assert set(fast_seeds).isdisjoint(set(hires_seeds))
+    assert hires_seeds == list(range(5000, 5024))
+    with pytest.raises(ValueError, match="mesh"):
+        TissueEnvironment(cases[0][1], tissue_mode="hires")
+    with pytest.raises(ValueError, match="mesh"):
+        TissueEnvironment(hires[0][1], tissue_mode="fast")
 
 
 def test_moving_mount_velocity_and_masked_landmarks():

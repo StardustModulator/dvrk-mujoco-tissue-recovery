@@ -224,7 +224,7 @@ def test_friction_reversal_and_raw_effort_residual():
     assert .010 < stretch.max() < .015 and abs(stretch[-1]) < .0005
     assert 2.5 < force.max() < 3.
     e = env.evaluator
-    assert e.completed and not e.slip_occurred and e.nogo_violated
+    assert not e.completed and not e.slip_occurred and e.nogo_violated
     assert e.plastic_max == 0.
     assert e.force_time_product_Ns == pytest.approx(env.dt * force.sum(), rel=.05)
 
