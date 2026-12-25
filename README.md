@@ -2,7 +2,7 @@
 
 Can a controller tell a slipping grasp from a permanently stretching flap, then unload or regrasp before damage increases? This CPU-reproducible benchmark is a research stepping stone for work in the Johns Hopkins University Laboratory for Computational Sensing and Robotics (JHU LCSR) dVRK ecosystem. It uses a simulated Classic Patient Side Manipulator (PSM), rotary jaws and an elasto-plastic sheet. It is an independent simulation study with no claim of JHU endorsement.
 
-**Evidence so far.** [Gate 0](#gate-0--verified-contact-mechanics) verifies the newton-scale flap mechanics in MuJoCo 4.2.0. The [benchmark tables](#benchmark-results) and checked-in video document the earlier ribbon experiment. The two-tier supervisor is strictly **in-silico IEC 80601-2-77-aligned**. The terminology describes simulated recovery and a latched stop. This work makes no claim of standards compliance, certification, clinical safety or hardware validation.
+**Evidence so far.** [Gate 0](#gate-0--verified-contact-mechanics) verifies the newton-scale flap mechanics in MuJoCo 4.2.0. The [demo](#video-and-telemetry) and [benchmark figure](demo/benchmark_summary.png) show the anchored flap. The [benchmark tables](#benchmark-results) document the earlier ribbon experiment. The two-tier supervisor is strictly **in-silico IEC 80601-2-77-aligned**. The terminology describes simulated recovery and a latched stop. This work makes no claim of standards compliance, certification, clinical safety or hardware validation.
 
 ## Run locally
 
@@ -20,15 +20,20 @@ Use `MUJOCO_GL=egl` on systems with EGL. The [CI matrix](.github/workflows/ci.ym
 
 ### Video and telemetry
 
-[Watch the original ribbon experiment](demo/dvrk_tissue_recovery_demo.mp4) · 1280 × 720 · H.264 · 60 FPS · 216 frames · 3.60 s
+[Watch the two-act recovery demo](demo/dvrk_tissue_recovery_demo.mp4) · 1440 × 810 · H.264 · 60 FPS · 16.8 s
 
-[![Recovered hold at 2.00 seconds with the CBF-QP active](demo/demo_preview.png)](demo/dvrk_tissue_recovery_demo.mp4)
+[![Tier 1 regrasp after wet slip, with the endoscopic detail, full Classic PSM and live traction trace](demo/demo_preview.png)](demo/dvrk_tissue_recovery_demo.mp4)
 
-The current `dvrk-demo` command renders the anchored flap with 1.25× stiffness and a 0.60× yield threshold. Friction falls to 0.14 at 0.56 s and stays there. See the [current endoscope view and clearance comparison](gate0_frames/5_vessel_clearance.png).
+1. **Autonomous recovery.** The anchored flap has 1.25× stiffness and a 0.60× yield threshold. Friction drops to 0.14 at 0.56 s. The supervisor detects slip, commands a deeper bite and resumes retraction. The evaluator confirms a terminal hold.
+2. **Two-phase safe patient release.** A separate trial loses RGB input for 0.72 s starting at 0.78 s. The Tier 2 latch engages during the outage. The controller unloads tension, then commands zero tip velocity while opening the jaws. Automatic resumption stays locked after vision returns.
 
-Each frame uses the nearest 100 Hz control tick and its matching MuJoCo endoscope image. The event log preserves brief control events between frames. The overlay traces the simulated perimeter. The translucent cyan capsule marks the vessel exclusion zone. The heatmap shows absolute axial strain from adjacent vertex distances. Plastic peak comes separately from the decoded permanent strain field. True traction, geometry overlays, the injection time and hold confirmation are display-only. Extract the preview with `ffmpeg -ss 2 -i demo/dvrk_tissue_recovery_demo.mp4 -frames:v 1 -y demo/demo_preview.png`.
+Both trials run the sensorless controller at 100 Hz on the 2 kHz plant. The clock shows simulation time and resets between trials. Playback runs at 0.30× speed, slowing to 0.06× for unloading and 0.15× for jaw release. Each frame shows a sampled physics pose and the latest controller output. The presentation views, true pad traction, force-time product (FTP), plastic strain, clearance and hold confirmation are display-only. The cyan capsule marks the vessel exclusion zone. The shaded estimate band is clipped to the displayed 0–4 N range.
 
-The standalone [Gate 0 replay](src/dvrk_tissue_recovery/bench/gate0.py) is open loop. Traction is the magnitude of the vector sum of pad forces on the flap, and the heatmap uses the recorded plastic state. The **illustrative monitor** uses ideal edge tracking, nominal linear elasticity, a heuristic uncertainty band and example thresholds. Its regime and tier badges annotate the replay. They do not command recovery or measure supervisor performance.
+`dvrk-demo` writes the movie and a lossless preview of the widest measured Tier 1 jaw opening. See the [design system](docs/DESIGN_SYSTEM.md) for the font stack and icon conventions.
+
+The [benchmark figure](demo/benchmark_summary.png) uses the anchored-flap `benchmark_results.json` from commit `aeb4b00`. Run `python -m dvrk_tissue_recovery.bench.figures` from the repository root with that report present, or pass `--input PATH` to select another report. This command reads only the JSON. The historical report yields a ribbon figure with undefined rates marked “No cases” and no single-channel ablation estimates.
+
+The standalone [Gate 0 replay](src/dvrk_tissue_recovery/bench/gate0.py) is open loop. Traction is the magnitude of the vector sum of pad forces on the flap, and the plastic strain readout uses the recorded plastic state. The **illustrative monitor** uses ideal edge tracking, nominal linear elasticity, a heuristic uncertainty band and example thresholds. Its regime and tier badges annotate the replay. They do not command recovery or measure supervisor performance.
 
 Use `--mode elastic`, `--mode slip` or `--mode plastic` for those illustrative Gate 0 replays. The legacy `--out` option remains available.
 

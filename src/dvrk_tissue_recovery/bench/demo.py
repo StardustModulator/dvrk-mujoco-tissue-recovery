@@ -4,24 +4,24 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from functools import lru_cache
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageColor, ImageDraw, ImageOps
 
 from ..contracts import RegimeEstimate, SafetyTier
+from .ink import BLUE, CARD, GOLD, GREEN, INK, MUTED, PAPER, RULE, RUST, TINT, Sheet
 
-WIDTH, HEIGHT, SPLIT = 1280, 720, 632
-PANEL, GRID, INK, MUTED = "#0c1826", "#2a3d51", "#f1f6fd", "#a4bdd0"
-TEAL, GOLD, RED, BLUE = "#60e1cd", "#ffc372", "#ff8b80", "#8bbaff"
+WIDTH, HEIGHT = 1280, 720  # independent single-camera API
+MOVIE_SIZE = 1440, 810
+DEFAULT_VIDEO = Path("demo/dvrk_tissue_recovery_demo.mp4")
 TIERS = {
-    SafetyTier.NOMINAL: ("NOMINAL", TEAL),
-    SafetyTier.TIER1_RECOVERY: ("TIER-1 RECOVERY", GOLD),
-    SafetyTier.TIER2_RASE_STOP: ("TIER-2 RASE STOP", RED),
+    SafetyTier.NOMINAL: ("RASE  /  NOMINAL", GREEN, "shield"),
+    SafetyTier.TIER1_RECOVERY: ("RASE  /  TIER 1", GOLD, "alert"),
+    SafetyTier.TIER2_RASE_STOP: ("RASE  /  TIER 2", RUST, "lock"),
 }
 
 
@@ -45,188 +45,304 @@ class Telemetry:
     cbf_active: bool = False
 
 
-@lru_cache
-def _font(size, bold):
-    return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size)
-
-
-def _label(draw, x, y, text, color=INK, size=16, bold=False, anchor="lm"):
-    draw.text((x, y), text, fill=color, font=_font(size, bold), anchor=anchor)
-
-
 def tissue_perimeter(vertices):
     """Follow every boundary vertex, including the bowed free edge at the bite."""
     return np.concatenate((vertices[0], vertices[1:, -1], vertices[-1, -2::-1],
                            vertices[-2:0:-1, 0]))
 
 
-def _camera(page, draw, frame, t):
-    view = frame if isinstance(frame, Image.Image) else Image.fromarray(frame)
-    # Use the same centre crop and scale for both camera and projected tissue.
-    scale = max(SPLIT / view.width, HEIGHT / view.height)
-    page.paste(ImageOps.fit(view.convert("RGB"), (SPLIT, HEIGHT)))
-    if t.tissue_outline_px is not None:
-        xy = np.asarray(t.tissue_outline_px) - np.array(view.size) / 2
-        points = (xy * scale + [SPLIT / 2, HEIGHT / 2]).tolist()
-        draw.line([tuple(p) for p in points + points[:1]], TEAL, 2)
-    tier, color = TIERS[SafetyTier(t.safety_tier)]
-    regime = RegimeEstimate(t.regime).value.replace("_", " ").upper()
-    draw.rounded_rectangle((18, 18, 164, 55), radius=7, fill=PANEL)
-    _label(draw, 91, 37, regime, TEAL, 15, True, "mm")
-    draw.rounded_rectangle((405, 18, 614, 55), radius=7, fill=color)
-    _label(draw, 510, 37, tier, PANEL, 16, True, "mm")
-    if t.axial_strain is not None:
-        if t.cbf_active:
-            draw.rounded_rectangle((405, 64, 614, 99), radius=7, fill=BLUE)
-            _label(draw, 510, 82, "CBF-QP ACTIVE", PANEL, 16, True, "mm")
-        if t.events:
-            top = 640 - 28 * len(t.events)
-            draw.rounded_rectangle((18, top - 34, 276, 646), radius=9, fill=PANEL)
-            _label(draw, 33, top - 14, "EPISODE EVENTS", MUTED, 13, True)
-            for i, (event, time) in enumerate(t.events):
-                y = top + 15 + 28 * i
-                _label(draw, 33, y, f"{time:.2f} s", MUTED, 15)
-                color = TEAL if event == "Hold recovered" else GOLD if i < 3 else INK
-                _label(draw, 110, y, event, color, 17, True)
-    draw.rectangle((0, 665, SPLIT, HEIGHT), fill=PANEL)
-    _label(draw, 22, 693, "PSM  /  " + t.source, INK, 16, True)
-    _label(draw, 610, 693, f"{t.time_s:06.3f} s", TEAL, 19, True, "rm")
+def _validate(data):
+    for t in data:
+        for g in (t.plastic_strain, t.axial_strain):
+            if g is not None and (np.ndim(g) != 2 or not np.size(g) or not np.isfinite(g).all()):
+                raise ValueError("Strain must be a finite 2-D grid")
+        if not np.isfinite([t.time_s, t.tension_hat_N, t.tension_uncertainty_N, t.traction_N,
+                            t.h_force, t.h_strain, t.force_time_product_Ns]).all() or (
+                                t.tension_uncertainty_N < 0):
+            raise ValueError("Invalid telemetry or negative uncertainty")
+    if not data or any(b.time_s <= a.time_s for a, b in zip(data, data[1:])):
+        raise ValueError("Need a nonempty sequence with increasing timestamps")
 
 
-def _heatmap(draw, t, limit, palette):
-    peak = np.abs(t.plastic_strain).max()
-    if t.axial_strain is not None:
-        grid = np.abs(t.axial_strain)
-        _label(draw, 660, 32, "AXIAL STRAIN", INK, 19, True)
-        _label(draw, 840, 32, f"Peak  {grid.max():.2%}", MUTED)
-        _label(draw, 1250, 32, f"Plastic peak  {peak:.2%}", GOLD, 17, True, "rm")
-    else:
-        grid = np.abs(t.plastic_strain)
-        _label(draw, 660, 32, "PLASTIC STRAIN", INK, 19, True)
-        _label(draw, 848, 32, "mjData.plastic", MUTED)
-        _label(draw, 1250, 32, f"Peak  {peak:.2%}", GOLD, 17, True, "rm")
-    y, x = grid.shape
-    cells = np.rint(grid / limit * 255).astype(int)
-    for (j, i), value in np.ndenumerate(cells):
-        x0, x1 = 660 + i * 590 / x, 660 + (i + 1) * 590 / x
-        y0, y1 = 60 + j * 118 / y, 60 + (j + 1) * 118 / y
-        draw.rectangle((x0, y0, max(x0, x1 - 2), max(y0, y1 - 2)), fill=palette[value])
-    _label(draw, 660, 198, "Free edge", MUTED, 14)
-    _label(draw, 1250, 198, "Pinned edge", MUTED, 14, anchor="rm")
-    _label(draw, 857, 198, "0%", MUTED, 14, anchor="rm")
-    for i, color in enumerate(palette):
-        draw.line((868 + 0.6 * i, 193, 868 + 0.6 * i, 203), color)
-    _label(draw, 1032, 198, f"{limit:.2%}", MUTED, 14)
-
-
-def _charts(data):
-    """Precompute fixed scales so comparable traces never jump as new data arrive."""
-    time = np.array([t.time_s for t in data])
-    estimate, delta, true, hf, hs, ftp = np.array([
-        (t.tension_hat_N, t.tension_uncertainty_N, t.traction_N, t.h_force,
-         t.h_strain, t.force_time_product_Ns) for t in data]).T
-    if not np.isfinite([time, estimate, delta, true, hf, hs, ftp]).all() or (delta < 0).any():
-        raise ValueError("Invalid telemetry or negative uncertainty")
-    if (np.diff(time) <= 0).any():
-        raise ValueError("Timestamps must increase")
-    xs = 719 + (time - time[0]) * 531 / (time[-1] - time[0] or 1.)
-    charts = []
-    for top, name, series, color, band in [
-        (238, "Tension estimate ± ΔF (N)", estimate, TEAL, (estimate - delta, estimate + delta, true)),
-        (350, "Force margin   h_force (N)", hf, BLUE, ()),
-        (462, "Strain margin   h_strain", hs, GOLD, ()),
-        (574, "Force-Time Product (N·s)", ftp, TEAL, ()),
-    ]:
-        lo = min(0., np.min((series, *band)))
-        hi = max(0., np.max((series, *band)))
-        if hi == lo:
-            hi = 1.
-        def project(y):
-            return top + 88 - 58 * (y - lo) / (hi - lo)
-
-        lines = [list(zip(xs, project(values))) for values in (series, *band)]
-        charts.append((top, name, color, lo, hi, project(0), series, lines))
-    return charts
-
-
-def _plots(draw, charts, i, data):
-    draw.line((660, 220, 1250, 220), GRID)
-    for top, name, color, lo, hi, zero, series, lines in charts:
-        _label(draw, 660, top, name, color, 16, True)
-        _label(draw, 1250, top, f"{series[i]:.4f}", color, 16, True, "rm")
-        for y, tick in [(top + 30, hi), (top + 88, lo)]:
-            draw.line((719, y, 1250, y), GRID)
-            _label(draw, 710, y, f"{tick:.3g}", MUTED, 13, anchor="rm")
-        draw.line((719, zero, 1250, zero), "#486075")
-        x, y = lines[0][i]
-        draw.line((x, top + 30, x, top + 88), MUTED)
-        if len(lines) > 1:
-            _label(draw, 940, top, f"True traction  {data[i].traction_N:.4f} N", GOLD, 15)
-            if i:
-                draw.polygon(lines[1][:i+1] + lines[2][i::-1], "#205057")
-                draw.line(lines[3][:i+1], GOLD, 2)
-        if i:
-            draw.line(lines[0][:i+1], color, 3)
-        draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill=color)
-    for f in (0., 0.25, 0.5, 0.75, 1.):
-        time = data[0].time_s + f * (data[-1].time_s - data[0].time_s)
-        _label(draw, 719 + 531*f, 691, f"{time:.2f} s", MUTED, 14, anchor="mm")
-
-
-def render_split_screen_video(frames: Iterable, telemetry: Iterable[Telemetry | Mapping],
-                              out_mp4: str | Path, fps: int = 60) -> Path:
-    """Stream RGB arrays/PIL frames and one Telemetry record per frame to ffmpeg.
-
-    Sample the camera and signals together at fps. The encoder never duplicates
-    or drops frames. Video replaces the destination only on successful encoding.
-    """
-    data = [Telemetry(**t) if isinstance(t, Mapping) else t for t in telemetry]
-    if not data or fps <= 0:
-        raise ValueError("Need telemetry and a positive frame rate")
-    charts = _charts(data)
-    grids = [np.asarray(g) for t in data for g in (t.plastic_strain, t.axial_strain)
-             if g is not None]
-    if any(g.ndim != 2 or not g.size or not np.isfinite(g).all() for g in grids):
-        raise ValueError("Strain must be a finite 2-D grid")
-    limit = max(0.001, max(np.abs(g).max() for g in grids))
-    from matplotlib import colormaps
-    palette = [tuple(rgb) for rgb in colormaps["inferno"](np.linspace(.12, .98, 256),
-                                                          bytes=True)[:, :3]]
-    dest = Path(out_mp4)
+def _encode(pages, dest, size, fps, preview=None):
+    """Stream losslessly composed frames. A failed render leaves the old video intact."""
+    dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if fps <= 0:
+        raise ValueError("Need a positive frame rate")
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         target = Path(tmp) / "render.mp4"
         command = ["ffmpeg", "-loglevel", "error", "-nostdin", "-f", "rawvideo",
-                   "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(fps),
-                   "-i", "pipe:0", "-an", "-c:v", "libx264", "-preset", "veryfast",
-                   "-pix_fmt", "yuv420p", "-crf", "18", "-movflags", "+faststart", str(target)]
+                   "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}", "-r", str(fps),
+                   "-i", "pipe:0", "-an", "-c:v", "libx264", "-preset", "fast",
+                   "-pix_fmt", "yuv420p", "-crf", "15", "-movflags", "+faststart", str(target)]
         with subprocess.Popen(command, stdin=subprocess.PIPE) as process:
-            for i, (frame, t) in enumerate(zip(frames, data, strict=True)):
-                page = Image.new("RGB", (WIDTH, HEIGHT), PANEL)
-                draw = ImageDraw.Draw(page)
-                _camera(page, draw, frame, t)
-                _heatmap(draw, t, limit, palette)
-                _plots(draw, charts, i, data)
+            for i, page in enumerate(pages):
+                if page.size != size or page.mode != "RGB":
+                    raise ValueError("Bad video frame")
+                if i == preview:
+                    page.save(target.with_suffix(".png"))
                 process.stdin.write(page.tobytes())
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command)
+        if preview is not None:
+            target.with_suffix(".png").replace(dest.with_name("demo_preview.png"))
         target.replace(dest)
     return dest
 
 
+def _tier(page, t, x, y):
+    label, accent, icon = TIERS[SafetyTier(t.safety_tier)]
+    page.box(x, y-19, x+224, y+19, TINT[accent], accent, 19)
+    page.icon(x+24, y, icon, accent, 22)
+    page.mono(x+44, y, label, 17, INK, bold=True)
+
+
+def _traction(page, data, i, limit, duration, *, x=30, y=523, width=902, upper=4):
+    """Common axes across both acts. Clip the uncertainty envelope to plot bounds."""
+    t = data[i]
+    right = x + width
+    page.card(x, y, right, y+256)
+    page.icon(x+31, y+31, "activity", BLUE, 26)
+    page.text(x+55, y+31, "Traction (N)", 23, bold=True)
+    page.line([(x+226, y+31), (x+254, y+31)], BLUE, 3)
+    page.text(x+264, y+31, "Estimate", 18, BLUE, bold=True)
+    page.mono(x+362, y+31, f"{t.tension_hat_N:.2f}", 18, BLUE, bold=True)
+    page.box(x+446, y+24, x+471, y+38, TINT[GOLD], GOLD, 2)
+    page.mono(x+488, y+31, f"± {t.tension_uncertainty_N:.2f}", 18, INK)
+    page.line([(x+600, y+31), (x+628, y+31)], INK, 2)
+    page.text(x+640, y+31, "True", 18, INK, bold=True)
+    page.mono(x+702, y+31, f"{t.traction_N:.2f}", 18, INK, bold=True)
+    left, end, top, bottom = x+46, right-123, y+68, y+213
+
+    def px(time):
+        return left+(end-left)*(time-data[0].time_s)/duration
+
+    def py(value):
+        return bottom-(bottom-top)*value/upper
+
+    for k in np.arange(0, upper + .001, max(1, np.ceil(upper/5))):
+        page.dash(left, py(k), end, py(k))
+        page.mono(left-13, py(k), f"{k:g}", anchor="rm")
+    interval = .5 if duration <= 3 else max(1., np.ceil(duration/8))
+    for time in np.arange(0, duration+.001, interval):
+        point = px(data[0].time_s+time)
+        page.dash(point, top, point, bottom)
+        page.mono(point, bottom+20, f"{time:.1f}", anchor="mm")
+    page.mono(end+12, bottom+20, "Time (s)", 15)
+    # Polygon coordinates extend beyond the axes when the band crosses an axis limit.
+    # Use a separate image for clipping, so out-of-range lines never ride a rail.
+    plot = page.image.crop((2*left, 2*top, 2*end+1, 2*bottom+1))
+    draw = ImageDraw.Draw(plot, "RGBA")
+    series = data[:i+1]
+
+    def path(get):
+        return [(round((px(s.time_s)-left)*2), round((py(get(s))-top)*2)) for s in series]
+
+    lo = path(lambda s: s.tension_hat_N-s.tension_uncertainty_N)
+    hi = path(lambda s: s.tension_hat_N+s.tension_uncertainty_N)
+    if i:
+        draw.polygon(lo+hi[::-1], GOLD+"33")
+        for edge in (lo, hi):
+            draw.line(edge, GOLD+"B0", 2)
+        draw.line(path(lambda s: s.traction_N), INK, 4, joint="curve")
+        draw.line(path(lambda s: s.tension_hat_N), BLUE, 5, joint="curve")
+    page.image.paste(plot, (2*left, 2*top))
+    page.line([(left, top), (left, bottom), (end, bottom)])
+    if limit is not None:
+        page.dash(left, py(limit), end, py(limit), RUST, 1.5, 7)
+        page.mono(end+12, py(limit), f"F_max {limit:g}", 15, RUST, bold=True)
+    for name, when in t.events:
+        flag = {"Slip detected": "Slip", "Hold recovered": "Hold",
+                "Blackout": "Blackout", "Compliant unload": "Unload"}.get(name)
+        if flag:
+            xx = px(when)
+            page.dash(xx, top+4, xx, bottom, MUTED, 1, 3)
+            page.mono(xx, top-7, flag, 15, INK, anchor="mm")
+    if any(a[1] < 0 for a in hi):
+        page.text(end+12, top+65, "Band above", 16, MUTED)
+        page.text(end+12, top+86, f"{upper:g} N clipped", 16, MUTED)
+    xx = px(t.time_s)
+    page.line([(xx, top), (xx, bottom)], BLUE, 1)
+    for value, color in [(t.traction_N, INK), (t.tension_hat_N, BLUE)]:
+        if 0 <= value <= 4:
+            page.circle(xx, py(value), 4.5, CARD, color, 1)
+
+
+def _header(page, act, t):
+    page.mono(30, 29, "CLASSIC PSM   /   MUJOCO SIMULATION", 16, BLUE, bold=True)
+    page.text(29, 68, "dVRK tissue recovery", 37, bold=True)
+    page.line([(465, 21), (465, 87)], RULE)
+    name = "WET SLIP" if act == 1 else "TWO-PHASE SAFE PATIENT RELEASE"
+    page.mono(498, 29, f"ACT 0{act}   /   {name}", 16, BLUE, bold=True)
+    page.text(497, 68, t.status, 28, bold=True)
+    _tier(page, t, 1186, 38)
+    page.mono(1298, 79, f"{t.speed:.2f}×   /   {t.time_s:.3f} s", 17, INK, anchor="mm")
+
+
+def _views(page, views, t, fault):
+    detail, profile, arm = views
+    for x, end, name, glyph, label in [
+        (30, 682, "CAM A   /   ENDOSCOPIC DETAIL", "crosshair", f"Jaw  {t.jaw_rad:.3f} rad"),
+        (702, 1410, "CAM B   /   OBLIQUE PROFILE", "layers", f"Clearance  {t.clearance_mm:.2f} mm"),
+    ]:
+        page.card(x, 107, end, 505)
+        page.icon(x+29, 130, glyph, BLUE, 22)
+        page.mono(x+52, 130, name, 16, INK, bold=True)
+        page.mono(end-19, 130, label, 16, BLUE, anchor="rm")
+
+    if detail is None:
+        # Never expose the scene through the shutter. Show the outage timer
+        # on paper while the independent oblique camera continues recording.
+        page.icon(356, 237, "alert", RUST, 44)
+        page.text(356, 295, "Endoscope blackout", 32, bold=True, anchor="mm")
+        page.text(356, 343, "The controller has lost the RGB edge signal.", 19, MUTED, anchor="mm")
+        elapsed = t.time_s - fault.occlusion_start_s
+        page.mono(356, 401, f"{elapsed:.3f} s without vision", 19, RUST, anchor="mm")
+    else:
+        page.paste(detail, 32, 152)
+        page.box(51, 171, 221, 211, CARD, INK)
+        page.text(136, 190, "Vessel keep-out", 20, role="note", anchor="mm")
+        page.line([(136, 211), (136, 246), (208, 281)])
+        page.circle(213, 283, 5, INK, CARD)
+    page.paste(arm, 1040, 152)
+    for x, end in ((30, 682), (702, 1410)):
+        page.line([(x, 152), (end, 152)], width=2)
+        page.box(x, 107, end, 505, None, width=2)
+    # Inset of the same exposure at the working end of the articulated arm.
+    mask = Image.new("L", (648, 648))
+    ImageDraw.Draw(mask).ellipse((0, 0, 647, 647), fill=255)
+    page.image.paste(profile.resize(mask.size, Image.Resampling.BILINEAR), (1434, 332), mask)
+    page.circle(879, 328, 162, INK, width=2)
+    page.circle(1086, 236, 19, BLUE, width=2)
+    page.line([(1015, 240), (1066, 236)], BLUE)
+    page.text(1300, 450, "Classic PSM", 22, role="note", anchor="mm")
+    page.line([(1228, 450), (1216, 450), (1188, 343)])
+    page.circle(1187, 338, 5, INK, CARD)
+
+
+def _monitor(page, t):
+    page.card(952, 523, 1410, 779)
+    page.icon(984, 554, "shield", BLUE)
+    page.text(1007, 554, "Barrier activity", 23, bold=True)
+    for x, name, active in ((975, "Force", t.force_active), (1188, "Vessel", t.vessel_active)):
+        accent = BLUE if active else MUTED
+        page.box(x, 582, x+199, 618, TINT[BLUE] if active else PAPER, accent, 18)
+        page.text(x+18, 600, name, 17, accent, bold=True)
+        page.mono(x+180, 600, "ACTIVE" if active else "IDLE", 16, accent, bold=True, anchor="rm")
+    for y, label, value in (
+        (650, "Force-time product (FTP)", f"{t.force_time_product_Ns:.3f} N·s"),
+        (695, "Peak plastic strain", f"{np.max(np.abs(t.plastic_strain)):.3%}"),
+        (740, "Tip speed command", f"{t.speed_mm_s:.2f} mm/s"),
+    ):
+        page.text(976, y, label, 19)
+        page.mono(1386, y, value, 21, INK, bold=True, anchor="rm")
+        if y != 740:
+            page.line([(976, y+22), (1386, y+22)], RULE, 1)
+
+
+def _page(act, data, i, limit, views):
+    from .replay import BLACKOUT, DURATION
+    page = Sheet(*MOVIE_SIZE)
+    t = data[i]
+    _header(page, act, t)
+    _views(page, views, t, BLACKOUT)
+    _traction(page, data, i, limit, DURATION)
+    _monitor(page, t)
+    return page.finish()
+
+
+def render_demo(dest=DEFAULT_VIDEO):
+    from .replay import Cameras, FPS, trials
+    episodes = trials()
+    for data, _ in episodes:
+        _validate(data)
+    # Use the widest measured opening during autonomous recovery for the hero still.
+    first = episodes[0][0]
+    preview = max((i for i, t in enumerate(first) if t.safety_tier is SafetyTier.TIER1_RECOVERY),
+                  key=lambda i: first[i].jaw_rad)
+    print(f"Preview frame {preview} at {first[preview].time_s:.3f} s", flush=True)
+
+    def pages():
+        camera = Cameras()
+        with camera.renderer:
+            for act, (data, limit) in enumerate(episodes, 1):
+                for i, t in enumerate(data):
+                    yield _page(act, data, i, limit, camera.views(t))
+
+    return _encode(pages(), dest, MOVIE_SIZE, FPS, preview)
+
+
+def render_split_screen_video(frames: Iterable, telemetry: Iterable[Telemetry | Mapping],
+                              out_mp4: str | Path, fps: int = 60) -> Path:
+    """Independent single-camera encoder for external data and the Gate 0 replays."""
+    data = [Telemetry(**t) if isinstance(t, Mapping) else t for t in telemetry]
+    _validate(data)
+    # A plastic Gate 0 replay can exceed the closed-loop demo's 4 N scale.
+    peak = max(max(t.traction_N, t.tension_hat_N+t.tension_uncertainty_N) for t in data)
+    upper = max(4, np.ceil(peak))
+    fields = [t.plastic_strain if t.axial_strain is None else t.axial_strain for t in data]
+    strain_max = max(.001, max(np.max(np.abs(field)) for field in fields))
+    pale, dark = [np.array(ImageColor.getrgb(c)) for c in (CARD, RUST)]
+
+    def pages():
+        for i, (frame, t) in enumerate(zip(frames, data, strict=True)):
+            page = Sheet(WIDTH, HEIGHT)
+            page.card(30, 24, 698, 422)
+            page.card(716, 24, 1250, 422)
+            view = frame if isinstance(frame, Image.Image) else Image.fromarray(frame)
+            camera = ImageOps.contain(view.convert("RGB"), (664, 394))
+            if t.tissue_outline_px is not None:
+                scale = np.divide(camera.size, view.size)
+                points = [tuple(p) for p in np.asarray(t.tissue_outline_px)*scale]
+                ImageDraw.Draw(camera).line(points+points[:1], BLUE, 2)
+            page.paste(camera, 364-camera.width//2, 223-camera.height//2)
+            if t.events:
+                name, time = t.events[-1]
+                page.box(45, 37, 371, 71)
+                page.mono(55, 54, f"{time:.2f} s  {name}", 16, INK)
+            if t.cbf_active:
+                page.box(485, 37, 684, 71, TINT[BLUE], BLUE)
+                page.mono(584, 54, "CBF-QP ACTIVE", 16, BLUE, anchor="mm")
+            page.mono(740, 57, t.source, 16, BLUE, bold=True)
+            _tier(page, t, 740, 109)
+            page.mono(1225, 109, f"{t.time_s:.3f} s", 20, INK, anchor="rm")
+            for j, (label, value) in enumerate((
+                ("Regime", RegimeEstimate(t.regime).value.replace("_", " ")),
+                ("Force margin", f"{t.h_force:.3f} N"),
+                ("Strain margin", f"{t.h_strain:.3f}"),
+                ("Force-time product", f"{t.force_time_product_Ns:.4f} N·s"),
+                ("Peak plastic strain", f"{np.max(np.abs(t.plastic_strain)):.3%}"),
+            )):
+                page.text(740, 153+32*j, label, 18)
+                page.mono(1225, 153+32*j, value, 19, INK, anchor="rm")
+            label = "Plastic strain" if t.axial_strain is None else "Absolute axial strain"
+            values = np.abs(fields[i])/strain_max
+            colors = np.rint(pale+(dark-pale)*values[..., None]).astype(np.uint8)
+            heatmap = Image.fromarray(colors).resize((486, 52), Image.Resampling.NEAREST)
+            page.paste(heatmap, 740, 312)
+            page.box(740, 312, 1226, 364, None, RULE, 0, 1)
+            page.text(740, 389, label, 17, MUTED)
+            page.mono(1225, 389, f"0 – {strain_max:.2%}", 16, MUTED, anchor="rm")
+            _traction(page, data, i, None, data[-1].time_s-data[0].time_s or 1.,
+                      y=440, width=1220, upper=upper)
+            yield page.finish()
+
+    return _encode(pages(), out_mp4, (WIDTH, HEIGHT), fps)
+
+
 def main(argv=None):
-    """Render a closed-loop recovery or one of the Gate 0 replays."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", "--output", type=Path, default=Path("dvrk-demo.mp4"))
+    parser.add_argument("--out", "--output", type=Path,
+                        help=f"Movie path (sensorless default: {DEFAULT_VIDEO})")
     parser.add_argument("--mode", choices=("elastic", "slip", "plastic", "sensorless"), default="sensorless")
     args = parser.parse_args(argv)
     os.environ.setdefault("MUJOCO_GL", "egl")
     if args.mode == "sensorless":
-        from .integration import render_sensorless
-        render_sensorless(args.out)
+        render_demo(args.out or DEFAULT_VIDEO)
     else:
         from .gate0 import render_trial
-        render_trial(args.mode, args.out)
+        render_trial(args.mode, args.out or Path("dvrk-demo.mp4"))
 
 
 if __name__ == "__main__":

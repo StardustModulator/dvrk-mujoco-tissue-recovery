@@ -80,6 +80,6 @@ Every 7-bot council audit must verify:
 ---
 
 ## 6. Iconography & Nostalgic Line Glyphs (Zero Basic Emojis)
-- **Never use basic OS/Unicode emojis** (e.g., 🚀, ✅, ⚠️, 📊, 🔥) inside any UI, dashboard, HUD, badge, chart, or README UI block.
+- **Never use basic OS/Unicode emojis** inside any UI, dashboard, HUD, badge, chart, or README UI block.
 - **Standard Icon Pack:** **Lucide Icons** (`lucide` / `lucide-react` / inline Lucide SVG paths) rendered in crisp `1.5px–1.75px` charcoal or accent ink strokes (`stroke-linecap="round"`, `stroke-linejoin="round"`, no glossy fills) so icons feel native to a technical drafting notebook.
 - **Python / Matplotlib / PIL HUDs:** Render clean vector/SVG-derived Lucide-style geometric line glyphs (shield, activity waveform, crosshair, lock, alert triangle, play/pause, layers) in `--ink-primary` or accent inks — never fallback to bitmap OS emojis.
