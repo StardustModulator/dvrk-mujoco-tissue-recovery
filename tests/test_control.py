@@ -292,9 +292,11 @@ def test_invalid_sensor_data_stops_and_latches():
 
 def test_strip_controller_ablation():
     obs = observation(xyz=(0., 0., .12))
-    est = estimate(RegimeEstimate.SLIP, force=.025)
+    # The upper tension estimate reaches the flap controller's 3.5 N limit.
+    est = estimate(RegimeEstimate.SLIP, force=3.3, uncertainty=.2)
     action = np.r_[PULL, CLOSED]
     filtered = StripController(recovery=False)(obs, est, action)
+    assert filtered.h_force == pytest.approx(0.)
     assert filtered.cbf_active and filtered.safety_tier is SafetyTier.NOMINAL
     assert filtered.recovery_action is RecoveryAction.TRACK_POLICY
     full = StripController(recovery=True)(obs, est, action)

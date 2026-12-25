@@ -53,10 +53,12 @@ def test_five_way_wet_slip(policy, tmp_path):
     bc, rewind, filtered, full, oracle = results
     assert all(r.slip_occurred for r in results)
     assert all(1.0 < r.extra["raw_effort_rmse_N"] < 1.5 for r in results)
-    assert all(0. < r.force_rmse_N < .01 for r in results[:-1])
-    assert .0002 < full.force_rmse_N < .005 and oracle.force_rmse_N == 0.
+    assert all(0. < r.force_rmse_N < .1 for r in results[:-1])
+    assert .005 < full.force_rmse_N < .1 and oracle.force_rmse_N == 0.
     assert not bc.completed and rewind.extra["rewinds"] > 0
-    assert not filtered.completed and filtered.extra["retries"] == 0
+    assert bc.nogo_violated and rewind.nogo_violated
+    # The filter can complete a 5 mm hold before the wet grasp escapes.
+    assert not filtered.recovered and filtered.extra["retries"] == 0
     for r in (filtered, full, oracle):
         assert r.extra["qp_solves"] >= r.steps and r.median_qp_ms > 0
         assert not r.nogo_violated and not r.plastic_yield_violated
@@ -99,7 +101,7 @@ def test_moving_mount_velocity_and_masked_landmarks():
         hidden = env.step()
         assert hidden.visual_edge.occluded and hidden.visual_edge.local_strain is None
         np.testing.assert_array_equal(visible.visual_edge.edge_pos_m, hidden.visual_edge.edge_pos_m)
-        # The thin-strip estimator must ignore an accidentally populated oracle field.
+        # The flap estimator must ignore an accidentally populated oracle field.
         assert estimator_factory()(visible) == estimator_factory()(replace(visible, oracle_tension_N=50.))
     finally:
         env.close()
@@ -120,7 +122,7 @@ def test_demo_cli(tmp_path):
     output = tmp_path / "closed-loop.mp4"
     cli = Path(sys.executable).with_name("dvrk-demo")
     log = subprocess.check_output([str(cli), "--output", str(output)], text=True)
-    for event in ("Yield warning", "Slip detected", "Regrasp", "QP limiting", "Hold recovered",
+    for event in ("Friction drop", "Slip detected", "Regrasp", "QP limiting", "Hold recovered",
                   "0 QP failures"):
         assert event in log
     probe = subprocess.check_output([
@@ -138,7 +140,7 @@ def test_nominal_tracking_needs_no_retries(policy):
     assert result.completed and not result.rase_escalated
     assert result.extra["regimes"] == "elastic,no_contact"
     assert result.extra["retries"] == 0 and result.extra["interventions"] > 0
-    assert 0.01 < result.peak_traction_N < .025
+    assert .8 < result.peak_traction_N < 3.5 and not result.nogo_violated
     assert not result.slip_occurred and not result.plastic_yield_violated
 
 
@@ -146,18 +148,21 @@ def test_strip_fusion_responds_to_motor_jaw_and_visual_channels():
     env = DVRKTissueEnv()
     try:
         rest = env.reset()
-        obs = replace(rest, jaw_effort=-.0005, jaw_pos=.052, jaw_vel=0.,
+        obs = replace(rest, jaw_effort=-.064, jaw_pos=.142, jaw_vel=0.,
                       visual_edge=replace(rest.visual_edge, stretch_m=.004))
         loaded = estimator_factory()(obs)
-        assert loaded.contact_detected and .009 < loaded.tension_hat_N < .013
-        assert .001 < loaded.tension_uncertainty_N < .01
+        assert loaded.contact_detected and .55 < loaded.tension_hat_N < .7
+        assert .1 < loaded.tension_uncertainty_N < .3
         effort = obs.joint_effort.copy()
         effort[2] = -2.
         noisy = estimator_factory()(replace(obs, joint_effort=effort))
-        assert 0 < noisy.tension_hat_N - loaded.tension_hat_N < .0001
+        assert 0 < noisy.tension_hat_N - loaded.tension_hat_N < .05
         assert not estimator_factory()(replace(obs, jaw_pos=.24)).contact_detected
         visual = replace(obs.visual_edge, stretch_m=.002)
         short = estimator_factory()(replace(obs, visual_edge=visual))
         assert short.tension_hat_N < .5 * loaded.tension_hat_N
+        local = replace(obs.visual_edge, local_strain=.61)
+        warning = estimator_factory()(replace(obs, visual_edge=local))
+        assert warning.regime.value == "yield_onset"
     finally:
         env.close()

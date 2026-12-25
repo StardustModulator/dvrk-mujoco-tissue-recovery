@@ -1,18 +1,59 @@
-"""Bridge the original Gate 0 trial and renderer to the video API.
-
-This module is used only by the example CLI. The generic video path and
-benchmark do not require a simulator or an OpenGL context.
-"""
+"""Gate 0 vessel steering check and synchronized contact replay."""
 from __future__ import annotations
+
+from pathlib import Path
 
 import mujoco as mj
 import numpy as np
 
 from .. import frames
 from ..contracts import RegimeEstimate, SafetyTier
-from ..sim.scene import DX, LENGTH, NX, NY, THICKNESS, Specimen
-from ..sim.trial import Trial
-from .demo import Telemetry, render_split_screen_video
+from ..sim.arm import require
+from ..sim.scene import CLOSE, DX, LENGTH, NX, NY, OPEN, THICKNESS, Specimen
+from ..sim.trial import ELASTIC_STROKE, Trial
+from .demo import Telemetry, render_split_screen_video, tissue_perimeter
+
+
+def check_steering(render=False, *, root=Path(".")):
+    """Compare matched straight and CBF-filtered 13.2 mm commands at 100 Hz."""
+    from ..control.strip import StripController
+    from ..perception.strip import StripEstimator
+    from ..sim import DVRKTissueEnv
+
+    env = DVRKTissueEnv()
+    controller, estimator = StripController(recovery=False), StripEstimator()
+    results = {}
+    try:
+        for method in ("straight", "cbf"):
+            obs = env.reset(seed=0)
+            max_offset = 0.
+            trace = []
+            # Ramp closure, dwell, pull at 16.5 mm/s for 800 ms, then hold.
+            for i in range(130):
+                angle = OPEN + (CLOSE - OPEN)*min(1., (i+1)/15)
+                vz = -ELASTIC_STROKE/.8 if 25 <= i < 105 else 0.
+                velocity = np.array([0., 0., vz])
+                if method == "cbf":
+                    cmd = controller(obs, estimator.update(obs), np.r_[velocity, angle])
+                    require(cmd.qp_status == "optimal", "Steering QP failed")
+                    velocity, angle = cmd.ee_vel_cmd, cmd.jaw_pos_cmd
+                obs = env.step_cartesian_velocity(velocity, angle)
+                max_offset = max(max_offset, abs(obs.ee_pose[0, 3]))
+                trace.append(1000*env.evaluator.clearance_m)
+            e = env.evaluator
+            require(e.stretch_m >= .010 and e.grasped and .8 <= e.traction_N <= 3.5
+                    and not e.slip_occurred and not e.plastic_yield_violated,
+                    f"{method} pull failed {e.metrics()}")
+            results[method] = dict(min_clearance_mm=1000*e.min_clearance_m, max_offset_mm=1000*max_offset,
+                                   stretch_mm=1000*e.stretch_m, traction_N=e.traction_N,
+                                   clearance_mm_100hz=trace)
+        require(results["straight"]["min_clearance_mm"] <= 0 < results["cbf"]["min_clearance_mm"],
+                "Expected only the straight pull to enter the vessel")
+        if render:
+            results["frame"] = frames.steering(env, results, root)
+        return results
+    finally:
+        env.close()
 
 
 class _Replay(Trial):
@@ -24,7 +65,7 @@ class _Replay(Trial):
 
     def observe(self, phase):
         super().observe(phase)
-        force = float(self.tangents.sum())
+        force = self.traction
         self.ftp += (force + self.last_force) * self.dt / 2
         self.last_force = force
         if self.d.time + self.dt / 2 < len(self.telemetry) / 60:
@@ -38,16 +79,16 @@ class _Replay(Trial):
         strain = np.abs(np.sqrt(1 + self.d.plastic / self.length2) - 1)
         grid = strain.reshape(NX - 1, NY - 1, 2, 3).max(axis=(2, 3))
         vertices = self.d.flexvert_xpos.reshape(NX, NY, 3)
-        outline = np.concatenate((vertices[0], vertices[-1, ::-1]))
+        outline = tissue_perimeter(vertices)
 
         # Illustrative optical extension proxy with ideal edge tracking, elastic
         # EA/L, a heuristic band and example limits. Never feeds the trial.
         extension = max(0., self.rest - self.edge_z())
         axial = extension / LENGTH
         area = (NX - 1) * DX * THICKNESS
-        estimate = self.specimen.young_Pa * area * axial if self.d.qpos[6] < .06 else 0.
-        delta = .002 + .25 * estimate
-        hf, hs = .035 - estimate - delta, .4 - axial
+        estimate = self.specimen.young_Pa * area * axial if min(self.normals) > 0 else 0.
+        delta = .06 + .25 * estimate
+        hf, hs = 3.5 - estimate - delta, .35 - axial
         if hs <= 0:
             self.tier = SafetyTier.TIER2_RASE_STOP
         elif self.tier != SafetyTier.TIER2_RASE_STOP:
@@ -69,12 +110,12 @@ class _Replay(Trial):
 
 def _project(xyz, hinge):
     """Match the rolled close-up camera in frames.render(detail=True)."""
-    az, el = np.deg2rad([107., -4.])
+    az, el = np.deg2rad([121., -4.])
     right = np.array([np.sin(az), -np.cos(az), 0.])
     up = np.array([-np.cos(az) * np.sin(el), -np.sin(az) * np.sin(el), np.cos(el)])
     offsets = (xyz - [0, 0, hinge + .0058]) @ np.stack((right, up)).T
-    c, s = np.cos(.68), np.sin(.68)
-    return [frames.WIDTH / 2, frames.HEIGHT / 2] + offsets @ [[c, -s], [-s, -c]] * (frames.HEIGHT / .014)
+    c, s = np.cos(.36), np.sin(.36)
+    return [frames.WIDTH / 2, frames.HEIGHT / 2] + offsets @ [[c, -s], [-s, -c]] * (frames.HEIGHT / .020)
 
 
 def render_trial(mode, out_mp4):

@@ -54,6 +54,12 @@ def _label(draw, x, y, text, color=INK, size=16, bold=False, anchor="lm"):
     draw.text((x, y), text, fill=color, font=_font(size, bold), anchor=anchor)
 
 
+def tissue_perimeter(vertices):
+    """Follow every boundary vertex, including the bowed free edge at the bite."""
+    return np.concatenate((vertices[0], vertices[1:, -1], vertices[-1, -2::-1],
+                           vertices[-2:0:-1, 0]))
+
+
 def _camera(page, draw, frame, t):
     view = frame if isinstance(frame, Image.Image) else Image.fromarray(frame)
     # Use the same centre crop and scale for both camera and projected tissue.

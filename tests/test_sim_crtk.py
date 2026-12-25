@@ -2,6 +2,7 @@
 import inspect
 from math import radians
 
+import mujoco as mj
 import numpy as np
 import pytest
 
@@ -11,7 +12,7 @@ from dvrk_tissue_recovery.contracts import (
     CRTKArmProtocol, CRTKJawProtocol, CRTKLocalProtocol, CRTKObservation, FaultSpec,
     MoveHandleProtocol,
 )
-from dvrk_tissue_recovery.sim import DVRKTissueEnv
+from dvrk_tissue_recovery.sim import DVRKTissueEnv, Specimen, Trial, equality_counts
 from dvrk_tissue_recovery.sim.arm import MASS_G, RATIOS
 from dvrk_tissue_recovery.sim.scene import CLOSE, LENGTH, MASS, OPEN, START
 
@@ -118,21 +119,39 @@ def test_commands_are_applied_by_drives():
         jaw.servo_jp(np.array([np.nan]))
 
 
-@pytest.mark.parametrize("mode, vertices", [("fast", 105), ("hires", 250)])
-def test_scene_and_linkage(mode, vertices):
+@pytest.mark.parametrize("active", ["true", "false"])
+def test_equality_inspection_detects_forbidden_constraints(active):
+    m = mj.MjModel.from_xml_string(f"""
+        <mujoco>
+          <worldbody><body name="a"><freejoint/><geom size=".01"/></body></worldbody>
+          <equality>
+            <weld body1="a" active="false"/>
+            <connect body1="a" anchor="0 0 0" active="{active}"/>
+          </equality>
+        </mujoco>""")
+    assert equality_counts(m) == dict(neq=2, mimics=0, neq_grasp=2, welds=1, connects=1)
+
+
+@pytest.mark.parametrize("mode, nx, ny", [("fast", 7, 10), ("hires", 9, 14)])
+def test_scene_and_linkage(mode, nx, ny):
+    vertices = nx*ny
     paths = asset_paths()
     assert set(paths) == {"scene", "tissue_fast", "tissue_hires", "psm_classic"}
     assert all(p.is_file() for p in paths.values())
     env = DVRKTissueEnv(tissue_mode=mode)
     m, d = env.model, env.data
-    assert m.nflexvert == vertices and m.nflex == 1 and m.ncam == 1
+    assert m.nflexvert == vertices and m.nflex == 1 and m.ncam >= 3
+    assert {"endoscope", "oblique_3q", "arm_overview"} <= {m.camera(i).name for i in range(m.ncam)}
+    assert m.geom("no_go").type[0] == mj.mjtGeom.mjGEOM_CAPSULE
+    assert m.opt.cone == mj.mjtCone.mjCONE_ELLIPTIC
+    assert m.flex_radius[0] == pytest.approx(.0013)
+    assert MASS == pytest.approx(.022*.036*.0026*1000)
     assert m.opt.timestep == .0005
     assert m.nplastic == len(m.flex_elemedge)
-    assert np.count_nonzero(m.flex_vertbodyid == 0) == 5
-    assert np.ptp(m.body_pos[m.flex_vertbodyid[env.evaluator.free], 1]) == pytest.approx(.00308)
+    assert np.count_nonzero(m.flex_vertbodyid == 0) == nx
+    assert np.ptp(m.body_pos[m.flex_vertbodyid[env.evaluator.free], 1]) == pytest.approx(.022)
     assert abs(d.flexvert_xpos[:, 2].max() - env.evaluator.rest_edge[2] - LENGTH) < .0003
-    # Only joint equalities (mjEQ_JOINT = 2), all five are pitch mimics.
-    assert m.neq == 5 and np.all(m.eq_type == 2)
+    assert equality_counts(m) == dict(neq=5, mimics=5, neq_grasp=0, welds=0, connects=0)
     assert np.all(m.eq_obj2id == m.joint("arm/pitch").id)
     np.testing.assert_array_equal(m.eq_data[:, 1], RATIOS[m.eq_obj1id - m.joint("arm/pitch_2").id])
     total = 0.
@@ -143,8 +162,8 @@ def test_scene_and_linkage(mode, vertices):
         assert np.all(body.inertia > 0)
         assert 2 * body.inertia.max() <= body.inertia.sum()
     assert 1. < total < 2.5
-    strip_mass = m.body_mass.sum() - m.body("trocar").mass[0] - total
-    assert strip_mass == pytest.approx(MASS * (vertices - 5) / vertices)
+    flap_mass = m.body_mass[m.flex_vertbodyid[m.flex_vertbodyid != 0]].sum()
+    assert flap_mass == pytest.approx(MASS * (vertices - nx) / vertices)
     for _ in range(4):
         obs = env.step_cartesian_velocity([0., 0., -.001], OPEN)
         assert np.isfinite(obs.ee_pose).all()
@@ -168,13 +187,14 @@ def _pull(env, stroke, *, release=False):
 def test_plastic_deformation_then_reset_and_offscreen_render():
     env = DVRKTissueEnv(oracle=True)
     try:
-        _pull(env, .0165)
+        _pull(env, .019)
         e = env.evaluator
         assert e.grasped and e.plastic_yield_violated and e.plastic_max > .01
+        assert env.data.plastic.max() > 0.
         assert env.step().oracle_tension_N == e.traction_N > 0.
         rgb, field = env.render(width=320, height=240)
         assert rgb.dtype == np.uint8 and rgb.shape == (240, 320, 3) and rgb.std() > 5
-        assert field.shape == (5, 21) and field.max() == e.plastic_max
+        assert field.shape == (7, 10) and field.max() == e.plastic_max
         assert env.reset().timestamp == 0.
         assert e.plastic_max == e.max_plastic_strain == 0.
         assert not e.plastic_strain_field().any()
@@ -198,13 +218,13 @@ def test_friction_reversal_and_raw_effort_residual():
         steady = transmission.load(-velocity)[2]
     assert reversing > steady + .4
     env.reset()
-    raw, force, stretch = _pull(env, .007, release=True)
+    raw, force, stretch = _pull(env, .0132, release=True)
     rmse = np.sqrt(np.mean((np.abs(raw) - force)**2))
     assert .8 < rmse < 2.
-    assert .005 < stretch.max() < .008 and abs(stretch[-1]) < .0005
-    assert .01 < force.max() < .03
+    assert .010 < stretch.max() < .015 and abs(stretch[-1]) < .0005
+    assert 2.5 < force.max() < 3.
     e = env.evaluator
-    assert e.completed and not e.slip_occurred and not e.nogo_violated
+    assert e.completed and not e.slip_occurred and e.nogo_violated
     assert e.plastic_max == 0.
     assert e.force_time_product_Ns == pytest.approx(env.dt * force.sum(), rel=.05)
 
@@ -245,15 +265,15 @@ def test_faults_replay_and_restore():
 
 def test_wet_slip_detaches_closed_grasp():
     env = DVRKTissueEnv(fault_spec=FaultSpec(wet_slip=True, wet_slip_time_s=.55))
-    _, force, stretch = _pull(env, .007)
-    assert stretch[54] > .003 and force[54] > .005
+    _, force, stretch = _pull(env, .0132)
+    assert stretch[54] > .006 and force[54] > .8
     assert force[-1] == 0. and abs(stretch[-1]) < .0005
-    assert env.evaluator.slip_occurred and not env.evaluator.completed
+    assert env.evaluator.slip_occurred and not env.evaluator.grasped and not env.evaluator.recovered
     assert env.evaluator.plastic_max == 0.
     assert env.arm.jaw.measured_jp()[0][0] < .06
 
 
-def test_trocar_drift_moves_only_the_arm_into_the_exclusion_sphere():
+def test_trocar_drift_along_vessel_axis_does_not_change_radial_clearance():
     env = DVRKTissueEnv(fault_spec=FaultSpec(trocar_drift=True))
     e = env.evaluator
     assert e.clearance_m > 0.
@@ -262,26 +282,9 @@ def test_trocar_drift_moves_only_the_arm_into_the_exclusion_sphere():
     tip = obs.ee_pose[:3, 3]
     assert tip[1] == pytest.approx(env.faults.drift_m(obs.timestamp), abs=2e-6)
     assert abs(env.arm.local_measured_cp()[0][1, 3]) < 2e-6
-    assert e.clearance_m == pytest.approx(np.linalg.norm(tip - e.nogo_center_m) - e.nogo_radius_m)
+    assert e.clearance_m == pytest.approx(np.linalg.norm((tip - e.nogo_center_m)[[0, 2]]) - e.nogo_radius_m)
     assert e.nogo_violated and e.min_clearance_m < 0.
     assert abs(obs.visual_edge.stretch_m) < .0001
-
-
-def test_counts_include_inactive_grasp_constraints():
-    import mujoco as mj
-    from dvrk_tissue_recovery.sim import equality_counts
-
-    model = mj.MjModel.from_xml_string("""
-    <mujoco>
-      <worldbody>
-        <body name="pad"><freejoint/><geom type="sphere" size=".001"/></body>
-      </worldbody>
-      <equality>
-        <weld body1="pad" active="false"/>
-        <connect body1="pad" anchor="0 0 0"/>
-      </equality>
-    </mujoco>""")
-    assert equality_counts(model) == dict(neq=2, neq_grasp=2, welds=1)
 
 
 def test_untimed_samples_and_moving_frame():
@@ -420,3 +423,23 @@ def test_cartesian_move_interpolates_orientation_on_the_short_arc():
     assert len(samples) > 2 and np.all(np.diff(np.array(samples)[:, 2]) > 0)
     np.testing.assert_allclose(np.array(samples)[:, :2], 0., atol=1e-9)
     np.testing.assert_allclose(arm.setpoint_cp()[0], goal, atol=1e-9)
+
+
+@pytest.mark.parametrize("mode", ["fast", "hires"])
+def test_contact_only_newton_hold_and_naive_violation(mode):
+    result = Trial(Specimen(), "elastic", tissue_mode=mode).run()
+    assert result["passed"], result["checks"]
+    assert 2.5 <= result["hold_traction_N"] <= 3.
+    assert all(3 <= x <= 8 for x in result["samples"]["pinch"]["normal_N"])
+    assert result["max_penetration_mm"] < .18 and result["plastic_max"] == 0.
+    assert result["min_clearance_mm"] < 0 < result["samples"]["pinch"]["clearance_mm"]
+
+
+def test_cbf_completes_pull_past_vessel():
+    from dvrk_tissue_recovery.bench.gate0 import check_steering
+
+    pair = check_steering()
+    measured = pair["cbf"]
+    assert pair["straight"]["min_clearance_mm"] < 0. < measured["min_clearance_mm"]
+    assert measured["max_offset_mm"] > .7
+    assert measured["stretch_mm"] > 10.

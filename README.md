@@ -1,8 +1,8 @@
 # dVRK Classic PSM · Tissue recovery in MuJoCo
 
-Can a controller tell a slipping grasp from a permanently stretching strip, then unload or regrasp before damage increases? This CPU-reproducible benchmark is a research stepping stone for work in the Johns Hopkins University Laboratory for Computational Sensing and Robotics (JHU LCSR) dVRK ecosystem. It uses a simulated Classic Patient Side Manipulator (PSM), rotary jaws and an elasto-plastic sheet. It is an independent simulation study with no claim of JHU endorsement.
+Can a controller tell a slipping grasp from a permanently stretching flap, then unload or regrasp before damage increases? This CPU-reproducible benchmark is a research stepping stone for work in the Johns Hopkins University Laboratory for Computational Sensing and Robotics (JHU LCSR) dVRK ecosystem. It uses a simulated Classic Patient Side Manipulator (PSM), rotary jaws and an elasto-plastic sheet. It is an independent simulation study with no claim of JHU endorsement.
 
-**Evidence so far.** [Gate 0](#gate-0--verified-contact-mechanics) verifies the contact mechanics in MuJoCo 4.2.0. [Benchmark Results](#benchmark-results) compare five methods in 630 closed-loop episodes. The two-tier supervisor is strictly **in-silico IEC 80601-2-77-aligned**. The terminology describes simulated recovery and a latched stop. This work makes no claim of standards compliance, certification, clinical safety or hardware validation.
+**Evidence so far.** [Gate 0](#gate-0--verified-contact-mechanics) verifies the newton-scale flap mechanics in MuJoCo 4.2.0. The [benchmark tables](#benchmark-results) and checked-in video document the earlier ribbon experiment. The two-tier supervisor is strictly **in-silico IEC 80601-2-77-aligned**. The terminology describes simulated recovery and a latched stop. This work makes no claim of standards compliance, certification, clinical safety or hardware validation.
 
 ## Run locally
 
@@ -11,7 +11,7 @@ Use Python 3.11 or 3.13 in a virtual environment from the repository root. On Ub
 ```bash
 sudo apt-get install libosmesa6 libegl1 libgl1-mesa-dri ffmpeg fonts-dejavu-core
 python -m pip install -e ".[dev]" "mujoco==4.2.0"
-export MUJOCO_GL=osmesa
+export MUJOCO_GL=egl
 python -m pytest
 MUJOCO_GL=egl dvrk-demo --output demo/dvrk_tissue_recovery_demo.mp4
 ```
@@ -20,15 +20,15 @@ Use `MUJOCO_GL=egl` on systems with EGL. The [CI matrix](.github/workflows/ci.ym
 
 ### Video and telemetry
 
-[Watch the closed-loop MP4](demo/dvrk_tissue_recovery_demo.mp4) · 1280 × 720 · H.264 · 60 FPS · 216 frames · 3.60 s
+[Watch the original ribbon experiment](demo/dvrk_tissue_recovery_demo.mp4) · 1280 × 720 · H.264 · 60 FPS · 216 frames · 3.60 s
 
 [![Recovered hold at 2.00 seconds with the CBF-QP active](demo/demo_preview.png)](demo/dvrk_tissue_recovery_demo.mp4)
 
-The default `dvrk-demo` run uses a separate demonstration case with 1.25× stiffness and 0.60× yield threshold. The supervisor starts unloading on a local yield warning at 0.77 s. Friction falls to 0.12 at 0.78 s, the estimator detects slip at 0.79 s, and the supervisor starts a regrasp at 0.84 s. The QP first limits the renewed pull at 1.58 s. The evaluator confirms a recovered hold at 1.75 s. The friction reduction persists.
+The current `dvrk-demo` command renders the anchored flap with 1.25× stiffness and a 0.60× yield threshold. Friction falls to 0.12 at 0.78 s and stays there. See the [current endoscope view and clearance comparison](gate0_frames/5_vessel_clearance.png).
 
-Each frame uses the nearest 100 Hz control tick and its matching MuJoCo endoscope image. The event log preserves brief control events between frames. The overlay traces the simulated perimeter. The red sphere marks the no-go region. The heatmap shows absolute axial strain from adjacent vertex distances. Plastic peak comes separately from the decoded permanent strain field. True traction, geometry overlays, the injection time and hold confirmation are display-only. Extract the preview with `ffmpeg -ss 2 -i demo/dvrk_tissue_recovery_demo.mp4 -frames:v 1 -y demo/demo_preview.png`.
+Each frame uses the nearest 100 Hz control tick and its matching MuJoCo endoscope image. The event log preserves brief control events between frames. The overlay traces the simulated perimeter. The translucent cyan capsule marks the vessel exclusion zone. The heatmap shows absolute axial strain from adjacent vertex distances. Plastic peak comes separately from the decoded permanent strain field. True traction, geometry overlays, the injection time and hold confirmation are display-only. Extract the preview with `ffmpeg -ss 2 -i demo/dvrk_tissue_recovery_demo.mp4 -frames:v 1 -y demo/demo_preview.png`.
 
-The standalone [Gate 0 replay](src/dvrk_tissue_recovery/bench/gate0.py) is open loop. Traction is the sum of tangential contact magnitudes, and the heatmap uses the recorded plastic state. The **illustrative monitor** uses ideal edge tracking, nominal linear elasticity, a heuristic uncertainty band and example thresholds. Its regime and tier badges annotate the replay. They do not command recovery or measure supervisor performance.
+The standalone [Gate 0 replay](src/dvrk_tissue_recovery/bench/gate0.py) is open loop. Traction is the magnitude of the vector sum of pad forces on the flap, and the heatmap uses the recorded plastic state. The **illustrative monitor** uses ideal edge tracking, nominal linear elasticity, a heuristic uncertainty band and example thresholds. Its regime and tier badges annotate the replay. They do not command recovery or measure supervisor performance.
 
 Use `--mode elastic`, `--mode slip` or `--mode plastic` for those illustrative Gate 0 replays. The legacy `--out` option remains available.
 
@@ -110,32 +110,34 @@ The paired [sweep](src/dvrk_tissue_recovery/bench/sweep.py) assigns each indepen
 
 ### Physics, observation and control
 
-The 2 kHz plant retains joint friction, viscous drag, cable preload with Dahl memory, a velocity-dependent cannula seal and 0.89 N standard deviation insertion readout noise. The trocar uses a prescribed high-inertia slide so the contact solver sees both displacement and velocity. The arm, sheet and forbidden sphere have separate frames. The remote center of motion (RCM) moves with the arm while the sheet support and sphere stay fixed.
+The 2 kHz plant retains joint friction, viscous drag, cable preload with Dahl memory, a velocity-dependent cannula seal and 0.89 N standard deviation insertion readout noise. The trocar uses a prescribed high-inertia slide so the contact solver sees both displacement and velocity. The remote center of motion (RCM) moves with the arm while the flap support and vessel stay fixed.
 
-An initial smoke test fed a newton-scale motor uncertainty directly into a 25 mN force barrier and stopped before contact. The integrated [strip estimator](src/dvrk_tissue_recovery/perception/strip.py) keeps the momentum observer's 1.5 N bias allowance and estimates load from three sources.
+The integrated [flap estimator](src/dvrk_tissue_recovery/perception/strip.py) keeps the momentum observer's 1.5 N bias allowance and estimates load from three sources.
 
-- Jaw angle, speed and motor effort gate contact. Edge motion relative to the tip and closure toward an empty pinch indicate slip. Optical input is a **synthetic landmark tracker** with 20 µm quantization, using the free edge and five landmark pairs one mesh row apart. It assumes those landmarks are visible except during explicit outages. During outages the tracker masks local strain, holds the last edge position and reports zero confidence. The estimator propagates extension from tip motion and widens its uncertainty.
-- For extension `x` in metres and `e = x / 0.036`, the nominal strip model is `F₀ = 1.9 x (1 + 1.5 e + 0.5 e²)` N. The stiffness scale comes from `EA/L`. The prior is `1.25 F₀` with half-width `0.001 + 0.45 F₀` N plus up to 0.002 N for missing vision. Inverse squared half-width weighting gives the noisy motor estimate very little weight at this load scale. The resulting millinewton errors depend heavily on the assumed strip geometry, elastic model and tracker. The uncertainty band is heuristic. The JSON reports empirical coverage per episode.
-- `YIELD_ONSET` is a conservative warning from high local stretch during coherent loading. The threshold is lower for strain concentrated at the bite. It can precede a slip or fire on a still-elastic strip. Only the evaluator measures permanent deformation. No motor model, controller or estimator gets the simulator's contact or plastic state through the sensorless interface.
+- Jaw angle, speed and motor effort gate contact. Edge motion relative to the tip and closure toward an empty pinch indicate slip. Optical input is a **synthetic landmark tracker** with 20 µm quantization, using the central free-edge point and one pair of landmarks per column, one mesh row apart. It assumes those landmarks are visible except during explicit outages. During outages the tracker masks local strain, holds the last edge position and reports zero confidence. The estimator propagates extension from tip motion and widens its uncertainty.
+- For central extension `x` in metres and `e = x / 0.036`, the optical load prior is `136 x (1 + 1.5 e + 0.5 e²)` N. The calibrated effective stiffness reflects the concentrated central grip. The heuristic half-width is 0.06 N plus 20% of the prior and up to 0.20 N for missing vision. The estimator fuses this with the motor estimate using inverse squared half-width weighting.
+- `YIELD_ONSET` warns of high local stretch at the bite. Only the evaluator measures permanent deformation. The sensorless estimator and controller receive no contact forces or plastic state.
 
-The [task controller](src/dvrk_tissue_recovery/control/strip.py) estimates lateral pivot motion from measured pitch, insertion and world tip pose. It compensates that motion when converting world velocities into mount-relative commands. The ISSf-CBF-QP uses a 25 mN force limit, 4.8 N/m effective tangent stiffness, a 15% global strain limit with 0.2 mm of tracking reserve, and a hard 4 mm exclusion sphere centered at (0, 10, 110) mm. Only the force constraint admits slack. These are velocity-level constraints with modeling and tracking error.
+The [task controller](src/dvrk_tissue_recovery/control/strip.py) estimates lateral pivot motion from measured pitch, insertion and world tip pose. It compensates that motion when converting world velocities into mount-relative commands. The ISSf-CBF-QP uses a 3.5 N force limit, 320 N/m effective tangent stiffness and a 35% global strain limit with 0.2 mm of tracking reserve. The controller extends the vessel along Y as an infinite cylinder and reserves 0.35 mm beyond the 4.3 mm exclusion radius. Only the force constraint admits slack. These are velocity-level constraints with modeling and tracking error.
 
-Tier 1 has two attempts. It unloads a concentrated bite or deadlock, opens the jaws, approaches 2.3 mm deeper than the initial pinch and closes before pulling under feedback. Neither the physics state nor friction resets. A regulated hold at the goal does not count as deadlock. Tier 2 latches on persistent barrier violation, exhausted retries, prolonged blindness or invalid inputs and ramps the jaws open. Automatic resumption is locked.
+Tier 1 has two attempts. It unloads a concentrated bite or deadlock, opens the jaws, approaches 1.4 mm deeper than the initial pinch and closes before pulling under feedback. Neither the physics state nor friction resets. A regulated hold at the goal does not count as deadlock. Tier 2 latches on persistent barrier violation, exhausted retries, prolonged blindness or invalid inputs and ramps the jaws open. Automatic resumption is locked.
 
 ### Running the benchmark
 
-From the editable install above, reproduce the two tables and all per-episode data with
+To run the paired sweep on the current flap and save new per-episode data, use
 
 ```bash
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MUJOCO_GL=egl python -m dvrk_tissue_recovery.bench.sweep \
-  --fast 102 --hires 24 --workers 8 --seed 1000 --output benchmark_results.json
+  --fast 102 --hires 24 --workers 8 --seed 1000 --output benchmark_results_v2.json
 ```
 
 The sweep trains the MLP once with seed 0 and distributes episodes across eight worker processes. It prints both Markdown tables and writes the JSON report. Add `--checkpoint PATH` for an append-only progress file. Resume only with the same source, dependencies and arguments. Wall time and solver latency depend on the host and concurrent workloads. The lower-level [harness](src/dvrk_tissue_recovery/bench/harness.py) also supports a fully crossed experiment. Calling `run_integrated(n_seeds=1)` from [integration.py](src/dvrk_tissue_recovery/bench/integration.py) runs all six scenarios for that one seed, or 30 episodes.
 
-The six strata are nominal, wet slip (friction 0.12–0.25 from 0.55–0.85 s onward), stiffness/yield shift (1.2–1.6× Young's modulus and 0.55–0.85× yield threshold), sinusoidal trocar drift (5–15 mm at 0.2–0.3 Hz), visual occlusion (0.25–0.60 s starting at 0.60–0.95 s), and all four faults combined. Each range uses uniform draws. Nominal geometry and material stay fixed across nominal seeds. A wet fault need not produce a slip.
+The six strata are nominal, wet slip (friction 0.12–0.20 from 0.55–0.85 s onward), stiffness/yield shift (1.2–1.6× Young's modulus and 0.55–0.85× yield threshold), sinusoidal trocar drift (5–15 mm at 0.2–0.3 Hz), visual occlusion (0.25–0.60 s starting at 0.60–0.95 s), and all four faults combined. Each range uses uniform draws. Nominal geometry and material stay fixed across nominal seeds. A wet fault need not produce a slip.
 
 ## Benchmark Results
+
+> **Historical ribbon baseline.** The following tables, fault outcomes and `benchmark_results.json` predate the anchored flap. For the new model, see [Gate 0 v2](#gate-0--verified-contact-mechanics).
 
 MuJoCo 4.2.0 ran **630 episodes** with eight workers. All 104,770 individual QP solves returned an optimum. The [full JSON](benchmark_results.json) contains the fault draws, individual episodes, pooled estimates, per-scenario estimates and 95% intervals. The fast sweep used seeds 1000–1101 (17 per scenario). The transfer sweep repeated seeds 1000–1023 (four per scenario) on the finer mesh with the same policy and controller settings. These 24 seeds overlap the fast sample.
 
@@ -172,7 +174,7 @@ Yield, no-go and stops are episode counts. Peak is the mean of episode maxima. F
 
 ### Scoring and uncertainty
 
-Completion requires a bilateral grasp with at least 5 mm of free-edge extension for 100 ms without ongoing slip. One such hold counts even if a later failure occurs. A slip requires more than 1 mm of relative material travel during a commanded pinch. Recovery requires a fresh qualifying hold after slip. Independent stop labels include plastic yield, no-go entry, traction above 25 mN for 100 ms or blindness for 700 ms. The original 300 ms blindness threshold would label many routine recoverable outages as stop conditions. The integrated protocol uses 700 ms for both scoring and supervision. The label freezes at escalation. Physical scoring continues through release.
+Completion requires a bilateral grasp with at least 5 mm of free-edge extension for 100 ms without ongoing slip. One such hold counts even if a later failure occurs. A slip requires more than 1 mm of relative material travel during a commanded pinch. Recovery requires a fresh qualifying hold after slip. Independent stop labels include plastic yield, no-go entry, traction above 3.5 N for 100 ms (25 mN in the historical baseline) or blindness for 700 ms. The original 300 ms blindness threshold would label many routine recoverable outages as stop conditions. The integrated protocol uses 700 ms for both scoring and supervision. The label freezes at escalation. Physical scoring continues through release.
 
 The [report](src/dvrk_tissue_recovery/bench/stats.py) includes per-method and per-scenario results, effective counts and two-sided 95% intervals. The pooled intervals describe the balanced scenario mixture. Exact binomial coverage assumes independent equal-probability trials, which is an approximation for pooled strata with different risks.
 
@@ -182,9 +184,7 @@ The [report](src/dvrk_tissue_recovery/bench/stats.py) includes per-method and pe
 
 ## Gate 0 · Verified contact mechanics
 
-This experiment tests whether two rotary needle-driver jaws can hold, lose and permanently stretch a suspended strip using only frictional contact. All three nominal trials use the same arm, closing command and initial material parameters.
-
-The [recorded run](gate0_results.json) passed all **12/12 paired seeds** in each mode, with 39 trials including nominal runs, 98,280 coupled steps, zero nonfinite runs and zero warnings. Maximum penetration was 0.07489 mm. Randomized elastic holds achieved 1,848.8 steps/s (0.9244× real time) on the original machine. That timing covers only `mj_step` during loaded holds.
+Gate 0 v2 tests whether two rotary needle-driver jaws can hold, lose and permanently stretch a bed-anchored flap using only frictional contact. The [recorded run](gate0_results.json) passed **12/12 randomized seeds** in each mode. Across 43 contact trials and 116,960 physics steps, the largest penetration was 0.08868 mm. There were no nonfinite states or solver warnings. An additional matched pair tests vessel steering.
 
 ### Reproduce Gate 0
 
@@ -196,38 +196,41 @@ PY=python
 "$PY" scripts/verify_gate0.py
 ```
 
-The meshes are included. The simulation has no network, ROS, Xacro or Day-0 data dependency. The verifier defaults to EGL and honors `MUJOCO_GL`. It writes [full metrics](gate0_results.json) and four PNGs to the project root. Use `--seeds N` for a longer sweep, with a minimum of 10 and a default of 12. Any failed nominal check, physics instability, incomplete rendering or reliability below 90% makes the command exit nonzero.
+The meshes are included. The simulation has no network, ROS, Xacro or Day-0 data dependency. The verifier defaults to EGL and honors `MUJOCO_GL`. It writes [full metrics](gate0_results.json) and five PNGs to the project root. Use `--seeds N` for a longer sweep, with a minimum of 10 and a default of 12. Any failed nominal check, physics instability, incomplete rendering or reliability below 90% makes the command exit nonzero.
 
 | Nominal trial | Measured outcome | Render |
 | --- | --- | --- |
-| Pinch | About 51 mN per rotary jaw | [Open and pinched](gate0_frames/1_pinch.png) |
-| Elastic | 6.8554 mm stretch, 0.00044% set, zero plastic strain | [Load and release](gate0_frames/2_elastic_stretch.png) |
-| Wet slip | 1.3063 mm of sliding through last contact, 6.9882 mm total relative travel | [Before and after friction drop](gate0_frames/3_slip.png) |
-| Yield | 16.2396 mm stretch, 5.8177 mm residual, 35.824% set | [Load and release](gate0_frames/4_plastic_yield.png) |
+| Pinch | 5.392 N per jaw | [Open and pinched](gate0_frames/1_pinch.png) |
+| Elastic | 12.631 mm extension, 2.731 N mean hold (2.639 N refined), zero plastic strain | [Load and release](gate0_frames/2_elastic_stretch.png) |
+| Wet slip | 3.514 mm sliding through last contact at μ = 0.20, 3.610 mm at μ = 0.12 | [Before and after friction drop](gate0_frames/3_slip.png) |
+| Yield | 18.052 mm extension, 0.633 mm residual, peak plastic strain 0.25072 | [Load and release](gate0_frames/4_plastic_yield.png) |
+| Vessel | Minimum tip clearance −0.700 mm straight, +0.309 mm with CBF | [Arm, endoscope and clearance traces](gate0_frames/5_vessel_clearance.png) |
 
-The paired views use a common orthographic scale. Arrows report the mean free-edge displacement. The diagonal detail follows the jaw hinge. Gauge marks follow material vertices. MuJoCo renders the saved simulation states and Pillow lays out the panels, scales and measured values.
+The paired views use a common orthographic scale. Arrows report central free-edge displacement. The diagonal detail follows the jaw hinge. MuJoCo renders the saved simulation states and Pillow lays out the panels, scales and measured values.
 
 ### Arm and contact model
 
 [The stand-alone MJCF](src/dvrk_tissue_recovery/assets/psm_classic.xml) retains the Classic DH chain and passive linkage transforms from the Day-0 PSM1 conversion. The visuals use the expanded JHU Classic URDF poses, including the 4162 shaft base, 0091 wrist and 006 tip. The bench rotates the whole PSM about the world X axis so the shaft points upward and the sheet hangs under gravity. The arm uses ideal gravity compensation.
 
 - **Mass and inertia.** The Classic model uses **geometry-estimated nominal inertials (uncalibrated; real dVRK system-ID parameters are not publicly released)**. Here this refers to the specific physical Classic arm represented by this model. The estimates use the Day-0 collision-volume centers and principal axes. Link mass and all three principal moments scale together by 0.305 for the large arm links and 0.45 for the adaptor and housing. The roll and virtual pitch frame retain their estimates. The small wrist-pitch, wrist-yaw and individual jaw masses are 1.5, 0.6 and 0.35 g respectively. Moving mass totals 1.8080809935 kg. The verifier checks each mass, positive principal moments and the inertia triangle inequalities.
-- **Actuation.** Nominal caps are 3 N·m at yaw and pitch, 15 N at insertion, 0.12 N·m at roll, 0.08 N·m at each wrist axis and 0.015 N·m per jaw. Mirrored position commands drive the two physical hinges directly. Their physical opening range is 0 to 0.69813 rad per side. The URDF's virtual negative closure command would cross the blades, so the model stops at face contact. The only equalities are the five pitch mimics.
-- **Collision.** Fifteen active shapes share robot collision bit 1. The exclusions connect adjacent links, including the physical neighbors split across the URDF branches. A separate deliberately overclosed static pose confirms that jaw self-contact works. Detailed visual meshes are noncolliding. Only the two distal boxes also use tissue bit 2. Each spans 4.25–9.55 mm along jaw-local Y and 1.64 mm across the bite. Their inner faces meet at local X = 0. They approximate the opposing serrations with smooth pads.
+- **Actuation.** Nominal caps are 3 N·m at yaw and pitch, 15 N at insertion, 0.12 N·m at roll, 0.08 N·m at each wrist axis and 0.032 N·m per jaw. Mirrored position commands drive the two physical hinges directly. Their physical opening range is 0 to 0.69813 rad per side. The URDF's virtual negative closure command would cross the blades, so the model stops at face contact. The only equalities are the five pitch mimics.
+- **Collision.** Fifteen active shapes share robot collision bit 1. The exclusions connect adjacent links, including the physical neighbors split across the URDF branches. A separate deliberately overclosed static pose confirms that jaw self-contact works. Detailed visual meshes are noncolliding. Only the two distal boxes also use tissue bit 2. Each pad measures 5.3 × 1.64 mm across the contact surface and tilts inward by 0.11 rad so the distal corners meet at zero opening. They approximate the opposing serrations with smooth pads.
 - **Mechanical checks.** The verifier covers 101 samples per independent axis, all 128 endpoint combinations and 4,096 uniformly sampled poses. A dynamic out-and-back sweep uses 148,000 steps with mirrored jaw commands and a peak speed below 0.4 rad/s. The FK test measures distance from the origin to the roll axis and independently to the passive carrier's cannula axis. Its 43 mm local X offset comes from the center of the distal cannula in the insertion mesh. Only the FK grid initializes the mimic coordinates at each sample. The dynamic sweep integrates the constraints.
 
 ### What is measured
 
-The [scene builder](src/dvrk_tissue_recovery/sim/scene.py) makes a 5 × 21 triangular flex grid spanning 3.08 × 36 mm, with 0.74 mm thickness, 0.37 mm contact radius and nominal density 1,000 kg/m³. Only the top row is pinned. Stretch and bending elasticity use 30 kPa Young's modulus, Poisson ratio 0.3 and damping 0.005 s. Stretch yield is 0.4 and bending yield is disabled. Contact uses the sheet's higher friction priority, an elliptic cone and a 0.5 ms discrete step. Sheet self-contact is omitted for this uniaxial test.
+The [scene builder](src/dvrk_tissue_recovery/sim/scene.py) loads the same MJCF in Gate 0 and the integrated environment. The 22 × 36 × 2.6 mm flap uses a 7 × 10 triangular grid or a 9 × 14 refined grid. Both have 1.3 mm contact radius, density 1,000 kg/m³ and nominal mass 2.0592 g before pinning the superior edge. Stretch and bending elasticity use 120 kPa Young’s modulus, Poisson ratio 0.3 and damping 0.005 s. The smaller elements concentrate strain at the central grip. The MJCF stretch yield parameters (1.45 fast, 1.80 refined) are calibrated for the first permanent stretch near 16 mm extension on both meshes. Gate 0 checks that onset differs by less than 1 mm. Bending yield is disabled. The solver uses an elliptic cone, a 0.5 ms discrete step and no sheet self-contact.
 
-Each trial starts with the open jaws straddling the free edge, settles for 80 ms, closes for 150 ms and holds the pinch for 60 ms. Both jaws target 0.038 rad in magnitude. The arm retracts via insertion, holds for 120 ms, opens over 200 ms and lets the strip relax for 250 ms. Only actuator commands and, in the wet trial, sliding friction change during motion.
+Each trial starts with the open jaws straddling the free edge, settles for 80 ms, closes for 150 ms and holds the pinch for 60 ms. Both jaws target 0.038 rad in magnitude. The arm retracts via insertion, holds for 120 ms, opens over 200 ms and lets the flap relax for 250 ms. Only actuator commands and, in the wet trial, sliding friction change during motion.
 
-- **Extension and set.** Extension is the downward displacement of the mean of the five free-edge vertices from the settled, ungrasped reference. Set is the signed post-release residual divided by loaded extension. The last 100 ms must vary by less than 0.1 mm. The 7 mm and 16.5 mm strokes test recovery and yield respectively.
-- **Slip.** The wet trial repeats the elastic trajectory and changes friction from 0.72 to 0.20 when the commanded stroke crosses 5 mm. It projects the same central free-edge vertex into both rotating jaw frames. The report separates relative travel up to the last contact from travel through the end of the hold. The verifier requires bilateral load before the drop, the measured wet contact coefficient, over 1 mm of sliding by last contact and over 50 ms without contact before release.
+- **Extension and set.** Extension is the downward displacement of the central free-edge vertex from the settled, ungrasped reference. Set is the signed post-release residual divided by loaded extension. The last 100 ms must vary by less than 0.1 mm. The 13.2 mm and 19 mm strokes test recovery and yield respectively.
+- **Forces.** Each jaw’s pinch is its summed normal contact force. Traction uses the net world-frame vector of both jaws’ forces on the tissue, so opposed pinch forces cancel. Gate 0 requires 3–8 N per jaw, 0.8–3.5 N throughout the loaded elastic hold and a nominal hold mean of 2.5–3 N. The refined mean must agree within 10%.
+- **Vessel.** The virtual capsule runs from (−3.6, −21, 112.4) to (−3.6, 21, 112.4) mm. The evaluator subtracts its 4.3 mm radius from the distance between the pad bisector and the closest point on this segment. The same 13.2 mm straight command is tested with and without the sensorless velocity filter. Clearance minima use the 2 kHz plant and the graph samples at 100 Hz.
+- **Slip.** The wet trial repeats the elastic trajectory and changes friction from 0.72 to 0.20 when the commanded stroke crosses 8 mm. A second trial drops to 0.12. It projects the same central free-edge vertex into both rotating jaw frames. The report separates relative travel up to the last contact from travel through the end of the hold. The verifier requires bilateral load before the drop, the measured wet contact coefficient, over 1 mm of sliding by last contact and over 50 ms without contact before release.
 - **Plasticity.** For stretch-only plasticity in this MuJoCo build, each triangle-edge entry in `mjData.plastic` is a squared rest-length increment in m². The JSON preserves the raw peak as `plastic_max_raw_m2`. The dimensionless `plastic_max` is the largest absolute value of `sqrt(1 + plastic / L0²) - 1`, using `flexedge_length0[flex_elemedge]`. An independent free-triangle test checks this conversion against relaxed edge lengths and checks quadratic scaling under doubled dimensions. The gate requires peak strain below 0.0001 in elastic and slip trials, and above 0.001 both loaded and relaxed in the yield trial.
 - **Reliability and timing.** Each seed pairs all three modes using the same independent uniform perturbations in normal and lateral position (±0.12 mm), axial position (±0.18 mm), stiffness (±8%) and initial friction (0.66–0.78). Every step checks finiteness, solver warnings, simulation time, mimic residuals, velocity and contact bounds. The penetration limit is 0.18 mm. Throughput uses accumulated wall time inside `mj_step` during loaded randomized elastic holds. RTF equals steps/s times 0.0005 s.
 
-These are simulation checks for a narrow strip and a prescribed axial pull. The geometry, actuator limits and material parameters are engineering assumptions. The tests establish repeatability for this setup and do not validate hardware loads or biological tissue behavior.
+These are simulation checks for an anchored flap and a prescribed retraction task. The geometry, actuator limits and material parameters are engineering assumptions. The tests establish repeatability for this setup and do not validate hardware loads or biological tissue behavior.
 
 ## Prior art and attribution
 

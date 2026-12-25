@@ -7,6 +7,34 @@ import numpy as np
 from .kinematics import tool_pose
 
 
+def vessel_clearance(m, d, zone):
+    """Signed distance from the blade bisector to the finite capsule surface."""
+    tip = tool_pose(m, d)[:3, 3]
+    radius, half_length = m.geom_size[zone, :2]
+    axis = d.geom_xmat[zone, 2::3]
+    delta = tip - d.geom_xpos[zone]
+    along = max(-half_length, min(half_length, delta @ axis))
+    return float(np.linalg.norm(delta - along * axis) - radius)
+
+
+def pad_forces(m, d, pads, force6):
+    """Resolve forces on the flap in world axes before taking their resultant."""
+    net = np.zeros(3)
+    normals, tangents = np.zeros(2), np.zeros(2)
+    counts = [0, 0]
+    for i, contact in enumerate(d.contact):
+        if 0 not in contact.flex:
+            continue
+        pad = pads.index(max(contact.geom))
+        mj.mj_contactForce(m, d, i, force6)
+        normals[pad] += force6[0]
+        tangents[pad] += np.hypot(*force6[1:3])
+        counts[pad] += 1
+        sign = 1 if contact.flex[1] == 0 else -1
+        net += sign * (force6[:3] @ contact.frame.reshape(3, 3))
+    return float(np.linalg.norm(net)), normals, tangents, counts
+
+
 class GroundTruthEvaluator:
     """Accumulate metrics on every physics step, including short contacts."""
 
@@ -17,7 +45,8 @@ class GroundTruthEvaluator:
         self._force6 = np.zeros(6)
         self._length2 = model.flexedge_length0[model.flex_elemedge]**2
         self._zone = model.geom("no_go").id
-        self.nogo_center_m = model.geom_pos[self._zone].copy()
+        if model.geom_type[self._zone] != mj.mjtGeom.mjGEOM_CAPSULE:
+            raise ValueError("Expected a capsule vessel")
         self.nogo_radius_m = float(model.geom_size[self._zone, 0])
         # Each column ends at its pinned vertex. Both resolutions share this order.
         self.free = np.r_[0, np.flatnonzero(model.flex_vertbodyid == 0)[:-1] + 1]
@@ -25,14 +54,17 @@ class GroundTruthEvaluator:
         self.reset()
 
     def edge_position(self) -> np.ndarray:
-        return self._d.flexvert_xpos[self.free].mean(axis=0)
+        # A wide free edge bows under a central pull. Track the material point
+        # at the bite, consistently with the optical and slip measurements.
+        return self._d.flexvert_xpos[self._center].copy()
 
     def reset(self) -> None:
+        self.nogo_center_m = self._d.geom_xpos[self._zone].copy()
         self.rest_edge = self.edge_position()
         self.traction_N = self.peak_traction_N = self.force_time_product_Ns = 0.
         self.max_plastic_strain = self.plastic_max
         self.clearance_m = self.min_clearance_m = self._clearance()
-        self.nogo_violated = self.clearance_m < 0
+        self.nogo_violated = self.clearance_m <= 0
         self.slip_occurred = self.slipping = self.completed = self.grasped = False
         self._marker0 = None
         self.recovered = False
@@ -58,34 +90,20 @@ class GroundTruthEvaluator:
         return field.reshape(len(self.free), -1)
 
     def _clearance(self) -> float:
-        tip = tool_pose(self._m, self._d)[:3, 3]
-        return float(np.linalg.norm(tip - self.nogo_center_m) - self.nogo_radius_m)
-
-    def _contacts(self) -> tuple[float, bool]:
-        # Sum *vectors* on the sheet, so the opposing grip normals cancel.
-        net = np.zeros(3)
-        normals = [0., 0.]
-        for i, contact in enumerate(self._d.contact):
-            if 0 not in contact.flex:
-                continue
-            pad = self._pads.index(max(contact.geom))
-            mj.mj_contactForce(self._m, self._d, i, self._force6)
-            normals[pad] += self._force6[0]
-            sign = 1 if contact.flex[1] == 0 else -1
-            net += sign * (self._force6[:3] @ contact.frame.reshape(3, 3))
-        return float(np.linalg.norm(net)), bool(min(normals) > .001)
+        return vessel_clearance(self._m, self._d, self._zone)
 
     def update(self, closing: bool, dt: float) -> None:
         """Count slip after 1 mm material travel with the pinch still commanded."""
         d = self._d
-        self.traction_N, self.grasped = self._contacts()
+        self.traction_N, normals, _, _ = pad_forces(self._m, d, self._pads, self._force6)
+        self.grasped = bool(min(normals) > .001)
         self.peak_traction_N = max(self.peak_traction_N, self.traction_N)
         self.force_time_product_Ns += self.traction_N * dt
         self.max_plastic_strain = max(self.max_plastic_strain, self.plastic_max)
         self.clearance_m = self._clearance()
         self.min_clearance_m = min(self.min_clearance_m, self.clearance_m)
-        self.nogo_violated |= self.clearance_m < 0.
-        self.stretch_m = float(self.rest_edge[2] - d.flexvert_xpos[self.free, 2].mean())
+        self.nogo_violated |= self.clearance_m <= 0.
+        self.stretch_m = float(self.rest_edge[2] - d.flexvert_xpos[self._center, 2])
 
         if not closing:
             self._marker0 = None
