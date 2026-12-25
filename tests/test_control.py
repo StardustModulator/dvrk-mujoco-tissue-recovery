@@ -157,7 +157,7 @@ def test_online_stiffness_and_uncertainty_refresh_on_every_solve():
 
 
 @pytest.mark.parametrize("recovery", [False, True])
-@pytest.mark.parametrize("force,strain", [(1.9, .2), (.9, .34)])
+@pytest.mark.parametrize("force,strain", [(3., .2), (.9, .34)])
 def test_exact_strip_command_certified_on_moving_capsule_cap(monkeypatch, recovery, force, strain):
     # The cap has nonzero y gradient, so omitting the mount term changes
     # the fixture constraint. Check the exact vector passed out of the QP.
@@ -196,7 +196,7 @@ def test_exact_strip_command_certified_on_moving_capsule_cap(monkeypatch, recove
     nogo_margin = n @ velocity + qp.alpha_nogo * (h - qp.nogo_reserve_m)
     assert min(force_margin, strain_margin, nogo_margin) >= -1e-10
     assert cmd.nogo_barrier_active and abs(nogo_margin) < 1e-10
-    assert cmd.force_barrier_active == (abs(force_margin) < 1e-10) == (force == 1.9)
+    assert cmd.force_barrier_active == (abs(force_margin) < 1e-10) == (force == 3.)
     assert cmd.strain_barrier_active == (abs(strain_margin) < 1e-10) == (strain == .34)
 
 
@@ -455,8 +455,8 @@ def test_invalid_sensor_data_stops_and_latches():
 
 def test_strip_controller_ablation():
     obs = observation(xyz=(0., 0., .12))
-    # The upper tension estimate reaches the flap controller's 2.4 N limit.
-    est = estimate(RegimeEstimate.SLIP, force=2.2, uncertainty=.2)
+    # The upper tension estimate reaches the flap controller's 3.5 N limit.
+    est = estimate(RegimeEstimate.SLIP, force=3.3, uncertainty=.2)
     action = np.r_[PULL, CLOSED]
     filtered = StripController(recovery=False)(obs, est, action)
     assert filtered.h_force == pytest.approx(0.)
@@ -465,3 +465,16 @@ def test_strip_controller_ablation():
     full = StripController(recovery=True)(obs, est, action)
     assert full.recovery_action is RecoveryAction.REGRASP
     assert all(isinstance(cmd, CBFCommand) for cmd in (filtered, full))
+
+
+@pytest.mark.parametrize("force,retreat,stop", [(2., .01, False), (2., 0., True), (3.6, .01, True)])
+def test_blind_relief_does_not_mask_stalled_or_measured_overload(force, retreat, stop):
+    qp = RobustISSfCBFQP(F_max=3.5, K_eff=200., issf_gain=2e-6)
+    supervisor = SafetySupervisor(qp)
+    est = estimate(RegimeEstimate.OCCLUDED, force=force, uncertainty=1.6)
+    for t in (0., .11):
+        obs = observation(t, occluded=True)
+        obs.ee_vel[2] = retreat
+        cmd = supervisor.step(obs, est, PULL, CLOSED)
+        assert cmd.h_force < 0. and cmd.ee_vel_cmd[2] > 0.
+    assert cmd.auto_resume_locked is stop

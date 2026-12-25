@@ -26,8 +26,11 @@ def _references(tree):
 
 
 def test_no_privileged_fields_or_evaluator_shortcuts():
-    paths = sorted((ROOT / "perception").rglob("*.py"))
-    assert paths
+    paths = []
+    for module in ("perception", "control"):
+        sources = sorted((ROOT / module).rglob("*.py"))
+        assert sources
+        paths.extend(sources)
     runner = ROOT / "sim" / "runner.py"
     for path in [*paths, runner]:
         tree = ast.parse(path.read_text(), filename=str(path))

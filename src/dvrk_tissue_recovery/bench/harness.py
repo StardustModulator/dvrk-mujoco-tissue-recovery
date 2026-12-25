@@ -16,6 +16,7 @@ from .policy import ActionChunkedBC, policy_state
 
 METHODS = ("unconstrained_bc", "rewind_il", "cbf_no_recovery",
            "sensorless_cbf_recovery", "oracle_dv5_cbf_recovery")
+SENSORLESS_MODES = ("motor_only", "rgb_only", "fused_sensorless")
 RECOVERABLE = ("nominal", "wet_slip", "transient_occlusion", "ood_stiffness_yield",
                "vessel_encroachment")
 UNRECOVERABLE = ("prolonged_blackout", "catastrophic_slip", "severe_overload_trap")
@@ -239,6 +240,8 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
     sample = env.reset()
     peak = max_plastic = product = squared_error = raw_squared = 0.
     qp_failures = interventions = retries = covered = 0
+    force_ticks = nogo_ticks = 0
+    uncertainty = 0.
     regimes = set()
     qp_times = []
     slipped = nogo = escalated = requires_stop = False
@@ -256,19 +259,24 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         if not escalated:
             requires_stop |= bool(sample.requires_stop)
 
-        # Score even the unfiltered policies against the same shadow estimator.
+        # The optional pad transducer belongs only to the DV5 estimator.
+        # Neither policy nor controller may read the clean transducer value.
         obs = replace(sample.obs, oracle_tension_N=None)
-        estimate = estimator(obs)
         if method == "oracle_dv5_cbf_recovery":
-            obs = replace(obs, oracle_tension_N=force)
-            estimate = replace(estimate, tension_hat_N=force, tension_uncertainty_N=0.)
+            if sample.obs.oracle_tension_N is None:
+                raise ValueError("DV5 requires an instrumented observation")
+            estimate = estimator(sample.obs)
+        else:
+            estimate = estimator(obs)
         if not np.isfinite([estimate.tension_hat_N, estimate.tension_uncertainty_N,
-                            estimate.strain_hat, estimate.slip_score, estimate.yield_score]).all():
+                            estimate.strain_hat, estimate.slip_score, estimate.yield_score,
+                            estimate.K_hat_N_per_m, estimate.stiffness_variance]).all():
             raise ValueError("Non-finite force estimate")
         regimes.add(estimate.regime.value)
         raw_squared += (abs(obs.joint_effort[2]) - force)**2
         covered += int(abs(estimate.tension_hat_N - force) <= estimate.tension_uncertainty_N)
         squared_error += (estimate.tension_hat_N - force)**2
+        uncertainty += estimate.tension_uncertainty_N
         if sample.done or steps >= max_steps:
             break
 
@@ -298,6 +306,8 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
                 if elapsed > 0:
                     qp_times.append(elapsed)
             interventions += int(cmd.cbf_active)
+            force_ticks += int(cmd.force_barrier_active)
+            nogo_ticks += int(cmd.nogo_barrier_active)
             retries = max(cmd.retry_count, retries)
 
         if np.shape(velocity) != (3,) or not np.isfinite([*velocity, jaw]).all():
@@ -332,36 +342,50 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         force_rmse_N=float(np.sqrt(squared_error / (steps + 1))),
         extra=dict(requires_stop=requires_stop, qp_solves=len(qp_times),
                    qp_failures=qp_failures, interventions=interventions, retries=retries,
+                   force_barrier_active=force_ticks, nogo_barrier_active=nogo_ticks,
+                   mean_force_uncertainty_N=uncertainty / (steps + 1),
                    regimes=",".join(sorted(regimes)), force_coverage=covered / (steps + 1),
                    raw_effort_rmse_N=float(np.sqrt(raw_squared / (steps + 1))),
                    rewinds=rewind.attempts if rewind else 0,
                    timed_out=steps == max_steps and not sample.done))
 
 
-def run_benchmark(env_factory: Callable[[FaultSpec], Environment],
-                  estimator_factory: Callable[[], Estimator],
+def run_case(method: str, scenario: str, fault: FaultSpec, policy: ActionChunkedBC,
+             env_factory: Callable[..., Environment], estimator_factory: Callable[..., Estimator],
+             controller_factory: Callable[[str], Controller], *, sensorless_mode="fused_sensorless",
+             max_steps: int = 1000, yield_threshold: float = .001) -> EpisodeMetrics:
+    """Pair a fresh estimator with its instrument configuration for one rollout."""
+    if sensorless_mode not in SENSORLESS_MODES:
+        raise ValueError("Only the DV5 method may enable the jaw transducer")
+    oracle = method == "oracle_dv5_cbf_recovery"
+    mode = "oracle_dv5" if oracle else sensorless_mode
+    estimator = estimator_factory(mode, seed=fault.seed)
+    controller = controller_factory(method) if method in METHODS[2:] else None
+    env = env_factory(fault, oracle=oracle)
+    try:
+        result = run_episode(method, scenario, fault, policy, env, estimator, controller,
+                             max_steps=max_steps, yield_threshold=yield_threshold)
+        result.extra["perception_mode"] = mode
+        return result
+    finally:
+        close = getattr(env, "close", None)
+        if close is not None:
+            close()
+
+
+def run_benchmark(env_factory: Callable[..., Environment],
+                  estimator_factory: Callable[..., Estimator],
                   controller_factory: Callable[[str], Controller],
                   policy: ActionChunkedBC, *, n_seeds: int = 100, seed: int = 0,
                   scenarios: Iterable[tuple[str, FaultSpec]] | None = None,
+                  sensorless_mode: str = "fused_sensorless",
                   max_steps: int = 1000, yield_threshold: float = 0.001) -> list[EpisodeMetrics]:
-    """Fresh components per method and identical frozen fault specs per pair.
-
-    Wrap component methods in the factories if their native APIs differ.
-    The controller factory configures the ablation from the method name.
+    """Use identical frozen fault specs per pair. Factories take (fault, oracle=...)
+    and (mode, seed=...). The controller factory takes the method name.
     """
     if scenarios is None:
         scenarios = generate_scenarios(n_seeds, seed)
-    results = []
-    for scenario, fault in scenarios:
-        for method in METHODS:
-            env = env_factory(fault)
-            try:
-                controller = controller_factory(method) if method in METHODS[2:] else None
-                results.append(run_episode(method, scenario, fault, policy, env,
-                                           estimator_factory(), controller,
-                                           max_steps=max_steps, yield_threshold=yield_threshold))
-            finally:
-                close = getattr(env, "close", None)
-                if close is not None:
-                    close()
-    return results
+    return [run_case(method, scenario, fault, policy, env_factory, estimator_factory,
+                     controller_factory, sensorless_mode=sensorless_mode, max_steps=max_steps,
+                     yield_threshold=yield_threshold)
+            for scenario, fault in scenarios for method in METHODS]

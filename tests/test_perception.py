@@ -431,3 +431,20 @@ def test_ablation_channel_independence_and_oracle_replay():
     assert result.tension_hat_N != 1.5
     oracle.reset()
     assert oracle(measured) == result
+
+
+def test_camera_rate_current_spike_and_cached_flow_do_not_fake_a_slip():
+    estimator = SensorlessMultimodalEstimator()
+    for i in range(12):
+        # One transient in the noisy observer and one extrapolated position.
+        obs = sample(.01 * i, .005, load=6. if i == 3 else 1.)
+        capture = .04 * (i // 4)
+        edge = replace(obs.visual_edge, capture_timestamp_s=capture)
+        if i == 6:
+            edge.edge_pos_m[2] += .002
+        assert estimator(replace(obs, visual_edge=edge)).regime == RegimeEstimate.ELASTIC
+
+    # A real jump on the next independent frame still triggers immediately.
+    moved = sample(.12, .002, load=.5, tip_travel=.005)
+    edge = replace(moved.visual_edge, capture_timestamp_s=.12)
+    assert estimator(replace(moved, visual_edge=edge)).regime == RegimeEstimate.SLIP

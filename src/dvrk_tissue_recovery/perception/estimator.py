@@ -163,7 +163,11 @@ class _GraspTracker:
                 self._edge_offset = offset
             # Instantaneous flow catches a fast escape. Relative travel also
             # catches slow sliding through a bite with a fixed initial offset.
-            if sampled:
+            if sampled and edge.capture_timestamp_s != obs.timestamp:
+                # Extrapolated flow is useful for position control but
+                # contributes no independent evidence of escape.
+                relative_motion = 0.
+            elif sampled:
                 # Axial monocular tracker cannot resolve motion normal to the
                 # tissue plane. Allow for pixel quantization at 30 Hz.
                 travel = abs(obs.ee_pose[2, :3] @ (offset - self._edge_offset))
@@ -237,8 +241,8 @@ class RecursiveLeastSquares:
 class SensorlessMultimodalEstimator:
     """One estimator for all traction ablations on time-ordered CRTK samples.
 
-    RGB alone uses the unloaded calibration prior. Only fusion can identify
-    stiffness. The oracle requires an explicitly instrumented environment.
+    Single-channel runs use the unloaded stiffness prior. Pairing RGB with
+    either motor effort or the explicit jaw transducer enables online RLS.
     """
 
     def __init__(
@@ -272,32 +276,55 @@ class SensorlessMultimodalEstimator:
         self._tracker.reset()
         self.rls.reset()
         self._last_frame = None
+        self._efforts: deque[tuple[float, float, float]] = deque()
         self._started = False
         self._visible = False
         if self._oracle is not None:
             self._oracle.reset()
 
     def update(self, obs: CRTKObservation) -> EstimatorOutput:
-        if self._oracle is not None:
-            return self._oracle.update(obs)
-
+        edge = obs.visual_edge
         visibility = 0. if self.mode == "motor_only" else _visibility(obs)
+        first = not self._started
+        continuous = self._visible
+        self._started = True
+        self._visible = bool(visibility)
+        capture = edge.capture_timestamp_s if edge.capture_timestamp_s is not None else edge.timestamp
+        fresh = capture != self._last_frame
+        self._last_frame = capture
+        if self._oracle is not None:
+            result = self._oracle.update(obs)
+            if fresh and continuous and result.regime == RegimeEstimate.ELASTIC:
+                # Pixel uncertainty dominates the instrument noise in F = K x.
+                variance = result.tension_uncertainty_N**2 + (.00035 * self.rls.K_hat)**2
+                self.rls.update(edge.stretch_m, result.tension_hat_N, variance)
+            return replace(result, K_hat_N_per_m=self.rls.K_hat, stiffness_variance=self.rls.P)
+
         motor = motor_width = 0.
         if self.mode != "rgb_only":
             motor, motor_width = self.observer.update(obs)
             # Preserve the sign for tangent fits and RLS even at zero load.
             signed = self.observer.signed_tension_N
+            if self.mode == "motor_only" or edge.capture_timestamp_s is not None:
+                # Align about one exposure of motor samples to the latest
+                # insertion before comparing forces or fitting a new secant.
+                # Isolated current spikes otherwise mimic abrupt slip.
+                now, radius = obs.timestamp, obs.joint_pos[2]
+                while self._efforts and now - self._efforts[0][0] >= .030 - 1e-9:
+                    self._efforts.popleft()
+                self._efforts.append((now, radius, signed))
+                signed = sum(f + self.rls.K_hat * (r - radius)
+                             for _, r, f in self._efforts) / len(self._efforts)
         else:
             signed = self.rls.K_hat * obs.visual_edge.stretch_m if visibility else 0.
         result = self._tracker.update(obs, signed, motor_width, visibility,
                                       use_jaw_effort=self.mode != "rgb_only",
                                       use_vision=self.mode != "motor_only")
-        first = not self._started
-        continuous = self._visible
-        self._started = True
-        self._visible = bool(visibility)
+        if not result.contact_detected:
+            self._efforts.clear()
         if self.mode == "motor_only":
-            return replace(result, tension_hat_N=motor, motor_weight=1.)
+            return replace(result, tension_hat_N=motor, motor_weight=1.,
+                           K_hat_N_per_m=self.rls.K_hat, stiffness_variance=self.rls.P)
         if not visibility:
             # Do not extrapolate an optical force through missing images.
             if self.mode == "rgb_only":
@@ -307,11 +334,7 @@ class SensorlessMultimodalEstimator:
                            K_hat_N_per_m=self.rls.K_hat, stiffness_variance=self.rls.P,
                            motor_weight=1.)
 
-        edge = obs.visual_edge
         x = max(0., edge.stretch_m)
-        capture = edge.capture_timestamp_s if edge.capture_timestamp_s is not None else edge.timestamp
-        fresh = capture != self._last_frame
-        self._last_frame = capture
         if (self.mode == "fused_sensorless" and fresh and continuous
                 and result.contact_detected and result.regime == RegimeEstimate.ELASTIC):
             self.rls.update(x, signed, max(.01, motor_width / 2)**2)
@@ -319,7 +342,11 @@ class SensorlessMultimodalEstimator:
         # Combine inverse variances, including uncertainty in K and a model
         # discrepancy floor for the changing shape of the loaded flap.
         optical = self.rls.K_hat * x
-        rgb_width = hypot(.10 + .17 * optical, x * sqrt(self.rls.P),
+        # Geometric nonlinearity grows with elongation. Ramp its relative
+        # allowance up to the long-stroke calibration (17% at 10 mm).
+        # Pixel error, stiffness covariance and innovations remain separate.
+        shape_error = .17 * optical * min(1., x / .010)
+        rgb_width = hypot(.10 + shape_error, x * sqrt(self.rls.P),
                           .00035 * self.rls.K_hat, self.rls.mismatch_N) / visibility
         if self.mode == "rgb_only":
             weight = 0.

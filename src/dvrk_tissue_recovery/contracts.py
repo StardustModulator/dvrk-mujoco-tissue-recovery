@@ -114,6 +114,10 @@ class CBFCommand:
     auto_resume_locked: bool
     # When supervision also probes the policy, record both solver calls.
     qp_samples: tuple[tuple[str, float], ...] = ()
+    force_barrier_active: bool = False
+    strain_barrier_active: bool = False
+    nogo_barrier_active: bool = False
+    velocity_box_active: bool = False
 
 
 @dataclass(frozen=True)

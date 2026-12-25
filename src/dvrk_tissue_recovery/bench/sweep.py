@@ -6,6 +6,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, replace
 from functools import partial
 import json
+from multiprocessing import get_context
 from pathlib import Path
 import platform
 import sys
@@ -16,7 +17,7 @@ import scipy
 
 from ..contracts import EpisodeMetrics
 from ..sim.scene import build
-from .harness import METHODS, SCENARIOS, SEED_BASE, calibrate_rewind, generate_scenarios, run_episode
+from .harness import METHODS, SCENARIOS, SEED_BASE, calibrate_rewind, generate_scenarios, run_case
 from .integration import (
     CONTROL_HZ, DURATION_S, TissueEnvironment, controller_factory, estimator_factory,
 )
@@ -32,14 +33,11 @@ def paired_cases(n, seed, *, tissue_mode="fast"):
             yield case
 
 
-def _episode(job, policy, duration_s):
-    mode, scenario, fault, method = job
-    env = TissueEnvironment(fault, duration_s, mode)
-    try:
-        control = controller_factory(method) if method in METHODS[2:] else None
-        return run_episode(method, scenario, fault, policy, env, estimator_factory(), control)
-    finally:
-        env.close()
+def _episode(job, policy, duration_s, *, sensorless_mode="fused_sensorless"):
+    mesh, scenario, fault, method = job
+    factory = partial(TissueEnvironment, duration_s=duration_s, tissue_mode=mesh)
+    return run_case(method, scenario, fault, policy, factory, estimator_factory,
+                    controller_factory, sensorless_mode=sensorless_mode)
 
 
 def summarize(cases, episodes):
@@ -101,7 +99,9 @@ def run_sweep(fast=102, hires=24, seed=1000, workers=8, checkpoint=None):
     results = {mode: [] for mode in cases}
     count = _restore(checkpoint, jobs, results)
     pending = jobs[count:]
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    # The parent already initialized EGL during training and calibration.
+    # Forking its rendering threads can leave the workers blocked on a lock.
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
         completed = zip(pending, pool.map(worker, pending), strict=True)
         for i, (job, result) in enumerate(completed, count + 1):
             results[job[0]].append(result)
