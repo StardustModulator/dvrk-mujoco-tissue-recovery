@@ -21,8 +21,9 @@ class TransmissionDisturbance:
 
     def __init__(self, model, seed: int = 0):
         # Let the constraint solver handle stiction at zero velocity.
-        model.dof_frictionloss[:8] += self._coulomb
-        model.dof_damping[:8] += self._viscous
+        drives = model.jnt_dofadr[model.actuator_trnid[:, 0]]
+        model.dof_frictionloss[drives] += self._coulomb
+        model.dof_damping[drives] += self._viscous
         self.dt = model.opt.timestep
         self.reset(seed)
 

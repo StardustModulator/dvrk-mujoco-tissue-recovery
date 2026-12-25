@@ -40,6 +40,9 @@ class Telemetry:
     safety_tier: SafetyTier
     tissue_outline_px: np.ndarray | None = None
     source: str = "CLOSED LOOP"
+    axial_strain: np.ndarray | None = None
+    events: tuple[tuple[str, float], ...] = ()
+    cbf_active: bool = False
 
 
 @lru_cache
@@ -66,16 +69,36 @@ def _camera(page, draw, frame, t):
     _label(draw, 91, 37, regime, TEAL, 15, True, "mm")
     draw.rounded_rectangle((405, 18, 614, 55), radius=7, fill=color)
     _label(draw, 510, 37, tier, PANEL, 16, True, "mm")
+    if t.axial_strain is not None:
+        if t.cbf_active:
+            draw.rounded_rectangle((405, 64, 614, 99), radius=7, fill=BLUE)
+            _label(draw, 510, 82, "CBF-QP ACTIVE", PANEL, 16, True, "mm")
+        if t.events:
+            top = 640 - 28 * len(t.events)
+            draw.rounded_rectangle((18, top - 34, 276, 646), radius=9, fill=PANEL)
+            _label(draw, 33, top - 14, "EPISODE EVENTS", MUTED, 13, True)
+            for i, (event, time) in enumerate(t.events):
+                y = top + 15 + 28 * i
+                _label(draw, 33, y, f"{time:.2f} s", MUTED, 15)
+                color = TEAL if event == "Hold recovered" else GOLD if i < 3 else INK
+                _label(draw, 110, y, event, color, 17, True)
     draw.rectangle((0, 665, SPLIT, HEIGHT), fill=PANEL)
     _label(draw, 22, 693, "PSM  /  " + t.source, INK, 16, True)
     _label(draw, 610, 693, f"{t.time_s:06.3f} s", TEAL, 19, True, "rm")
 
 
 def _heatmap(draw, t, limit, palette):
-    grid = np.abs(np.asarray(t.plastic_strain))
-    _label(draw, 660, 32, "PLASTIC STRAIN", INK, 19, True)
-    _label(draw, 848, 32, "mjData.plastic", MUTED)
-    _label(draw, 1250, 32, f"Peak  {grid.max():.2%}", GOLD, 17, True, "rm")
+    peak = np.abs(t.plastic_strain).max()
+    if t.axial_strain is not None:
+        grid = np.abs(t.axial_strain)
+        _label(draw, 660, 32, "AXIAL STRAIN", INK, 19, True)
+        _label(draw, 840, 32, f"Peak  {grid.max():.2%}", MUTED)
+        _label(draw, 1250, 32, f"Plastic peak  {peak:.2%}", GOLD, 17, True, "rm")
+    else:
+        grid = np.abs(t.plastic_strain)
+        _label(draw, 660, 32, "PLASTIC STRAIN", INK, 19, True)
+        _label(draw, 848, 32, "mjData.plastic", MUTED)
+        _label(draw, 1250, 32, f"Peak  {peak:.2%}", GOLD, 17, True, "rm")
     y, x = grid.shape
     cells = np.rint(grid / limit * 255).astype(int)
     for (j, i), value in np.ndenumerate(cells):
@@ -155,9 +178,10 @@ def render_split_screen_video(frames: Iterable, telemetry: Iterable[Telemetry | 
     if not data or fps <= 0:
         raise ValueError("Need telemetry and a positive frame rate")
     charts = _charts(data)
-    grids = [np.asarray(t.plastic_strain) for t in data]
+    grids = [np.asarray(g) for t in data for g in (t.plastic_strain, t.axial_strain)
+             if g is not None]
     if any(g.ndim != 2 or not g.size or not np.isfinite(g).all() for g in grids):
-        raise ValueError("Plastic strain must be a finite 2-D grid")
+        raise ValueError("Strain must be a finite 2-D grid")
     limit = max(0.001, max(np.abs(g).max() for g in grids))
     from matplotlib import colormaps
     palette = [tuple(rgb) for rgb in colormaps["inferno"](np.linspace(.12, .98, 256),
@@ -185,10 +209,10 @@ def render_split_screen_video(frames: Iterable, telemetry: Iterable[Telemetry | 
 
 
 def main(argv=None):
-    """Render a measured Gate 0 replay with an explicitly illustrative monitor."""
+    """Render a closed-loop recovery or one of the Gate 0 replays."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=Path("dvrk-demo.mp4"))
-    parser.add_argument("--mode", choices=("elastic", "slip", "plastic", "sensorless"), default="plastic")
+    parser.add_argument("--out", "--output", type=Path, default=Path("dvrk-demo.mp4"))
+    parser.add_argument("--mode", choices=("elastic", "slip", "plastic", "sensorless"), default="sensorless")
     args = parser.parse_args(argv)
     os.environ.setdefault("MUJOCO_GL", "egl")
     if args.mode == "sensorless":

@@ -30,7 +30,7 @@ class SafetySupervisor:
         recovery_time_s: float = 0.25, saturation_timeout_s: float = 0.12,
         occlusion_timeout_s: float = 0.30, violation_timeout_s: float = 0.10,
         release_time_s: float = 0.20, jaw_open_rad: float = 0.24,
-        jaw_closed_rad: float = 0.038,
+        jaw_closed_rad: float = 0.038, regrasp_depth_m: float | None = None,
     ) -> None:
         if not isinstance(max_retries, int) or max_retries < 0:
             raise ValueError("max_retries must be a nonnegative integer")
@@ -47,6 +47,9 @@ class SafetySupervisor:
         self.violation_timeout_s = violation_timeout_s
         self.release_time_s = release_time_s
         self.jaw_open_rad, self.jaw_closed_rad = jaw_open_rad, jaw_closed_rad
+        if regrasp_depth_m is not None and not 0 < regrasp_depth_m < inf:
+            raise ValueError("Expected a positive regrasp depth")
+        self.regrasp_depth_m = regrasp_depth_m
         self.operator_reset()
 
     def operator_reset(self) -> None:
@@ -57,6 +60,7 @@ class SafetySupervisor:
         self._last_time = -inf
         self._saturated_since = self._blind_since = self._unsafe_since = inf
         self._started = 0.
+        self._home = None
         self._jaw_start = self.jaw_closed_rad
 
     @property
@@ -86,9 +90,25 @@ class SafetySupervisor:
             auto_resume_locked=True,
         )
 
-    def _recover(self, obs: CRTKObservation, est: EstimatorOutput) -> CBFCommand:
+    def _recover(self, obs: CRTKObservation, est: EstimatorOutput, u_nom: ArrayLike) -> CBFCommand:
         axis = self.qp.pull_axis
-        if self.recovery_action is RecoveryAction.REGRASP:
+        if self.regrasp_depth_m is not None:
+            # Unload the pinch before opening. Approach a deeper bite on the
+            # original edge, preserving transverse alignment throughout.
+            elapsed = obs.timestamp - self._started
+            phase = elapsed / self.recovery_time_s
+            velocity = np.array(u_nom, dtype=float)
+            velocity -= axis * (axis @ velocity)
+            if self.recovery_action == RecoveryAction.COMPLIANT_UNLOAD and elapsed < .06:
+                return self.qp.solve(obs, est, velocity - .015 * axis, self.jaw_closed_rad)
+            self.recovery_action = RecoveryAction.REGRASP
+            distance = axis @ (obs.ee_pose[:3, 3] - self._home) + self.regrasp_depth_m
+            velocity -= axis * np.clip(35. * distance, -.02, .036)
+            if phase < .6:
+                jaw = _ramp(self._jaw_start, self.jaw_open_rad, (phase - .1) / .2)
+            else:
+                jaw = _ramp(self.jaw_open_rad, self.jaw_closed_rad, (phase - .6) / .27)
+        elif self.recovery_action is RecoveryAction.REGRASP:
             # Open while backing off, approach with open jaws, then re-close at rest.
             phase = (obs.timestamp - self._started) / self.recovery_time_s
             speed = 0.3 * self.qp.v_max
@@ -124,9 +144,12 @@ class SafetySupervisor:
                 or not np.isfinite(obs.ee_pose[:3, 3]).all()):
             return self._stop(obs, est)
 
+        if self._home is None:
+            self._home = obs.ee_pose[:3, 3].copy()
         # Probe policy saturation even during recovery, so changing the reference
         # to a retreat cannot hide a persistent occluded deadlock.
         nominal = self.qp.solve(obs, est, u_nom, jaw_nom)
+        probe = (nominal.qp_status, nominal.solve_time_ms)
         saturated = nominal.cbf_active and (
             nominal.slack_used > 1e-9 or
             np.max(abs(nominal.ee_vel_cmd - np.clip(u_nom, -self.qp.v_max, self.qp.v_max))) > 1e-8
@@ -134,12 +157,15 @@ class SafetySupervisor:
         blind = obs.visual_edge.occluded or est.regime is RegimeEstimate.OCCLUDED
         unsafe = (min(nominal.h_force, nominal.h_strain, nominal.h_nogo) < -1e-10
                   or nominal.qp_status != "optimal")
-        self._saturated_since = min(self._saturated_since, now) if saturated else inf
-        self._blind_since = min(self._blind_since, now) if blind and saturated else inf
+        # A regulated hold within the goal region is not a deadlock.
+        strip = self.regrasp_depth_m is not None
+        stalled = saturated and (not strip or est.strain_hat * self.qp.rest_length_m < .005)
+        self._saturated_since = min(self._saturated_since, now) if stalled else inf
+        self._blind_since = min(self._blind_since, now) if blind and (saturated or strip) else inf
         self._unsafe_since = min(self._unsafe_since, now) if unsafe else inf
         if (now - self._unsafe_since >= self.violation_timeout_s
                 or now - self._blind_since >= self.occlusion_timeout_s):
-            return self._stop(obs, est)
+            return replace(self._stop(obs, est), qp_samples=(probe,))
 
         regrasp = self.recovery_action is RecoveryAction.REGRASP
         yielding = est.regime is RegimeEstimate.YIELD_ONSET
@@ -158,12 +184,14 @@ class SafetySupervisor:
                 return replace(nominal, retry_count=self.retry_count)
 
             if self.retry_count >= self.max_retries:
-                return self._stop(obs, est)
+                return replace(self._stop(obs, est), qp_samples=(probe,))
+            self._saturated_since = inf
             self.retry_count += 1
             self.safety_tier = SafetyTier.TIER1_RECOVERY
             self.recovery_action = action
             self._started, self._jaw_start = now, obs.jaw_pos
 
-        cmd = self._recover(obs, est)
+        cmd = self._recover(obs, est, u_nom)
         return replace(cmd, safety_tier=self.safety_tier, recovery_action=self.recovery_action,
-                       retry_count=self.retry_count, solve_time_ms=nominal.solve_time_ms + cmd.solve_time_ms)
+                       retry_count=self.retry_count, solve_time_ms=nominal.solve_time_ms + cmd.solve_time_ms,
+                       qp_samples=(probe, (cmd.qp_status, cmd.solve_time_ms)))

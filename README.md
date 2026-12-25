@@ -2,7 +2,7 @@
 
 Can a controller tell a slipping grasp from a permanently stretching strip, then unload or regrasp before damage increases? This CPU-reproducible benchmark is a research stepping stone for work in the Johns Hopkins University Laboratory for Computational Sensing and Robotics (JHU LCSR) dVRK ecosystem. It uses a simulated Classic Patient Side Manipulator (PSM), rotary jaws and an elasto-plastic sheet. It is an independent simulation study with no claim of JHU endorsement.
 
-**Evidence so far.** [Gate 0](#gate-0--verified-contact-mechanics) verifies the contact mechanics in MuJoCo 4.2.0. [Benchmark Results](#benchmark-results) are pending integration. The two-tier supervisor is strictly **in-silico IEC 80601-2-77-aligned**. The terminology describes simulated recovery and a latched stop. This work makes no claim of standards compliance, certification, clinical safety or hardware validation.
+**Evidence so far.** [Gate 0](#gate-0--verified-contact-mechanics) verifies the contact mechanics in MuJoCo 4.2.0. [Benchmark Results](#benchmark-results) compare five methods in 630 closed-loop episodes. The two-tier supervisor is strictly **in-silico IEC 80601-2-77-aligned**. The terminology describes simulated recovery and a latched stop. This work makes no claim of standards compliance, certification, clinical safety or hardware validation.
 
 ## Run locally
 
@@ -13,18 +13,24 @@ sudo apt-get install libosmesa6 libegl1 libgl1-mesa-dri ffmpeg fonts-dejavu-core
 python -m pip install -e ".[dev]" "mujoco==4.2.0"
 export MUJOCO_GL=osmesa
 python -m pytest
-dvrk-demo --out dvrk-demo.mp4
+MUJOCO_GL=egl dvrk-demo --output demo/dvrk_tissue_recovery_demo.mp4
 ```
 
-Use `MUJOCO_GL=egl` on systems with EGL. The [CI matrix](.github/workflows/ci.yml) probes OSMesa first and falls back to EGL. Both Python versions run the full discovered suite. The integration checks cover the MuJoCo import boundary, plastic-state reset, CRTK interface parity, plausible masses, absence of grasp welds and QP feasibility as those modules land. Run `python -m pytest tests/test_bench.py` for the isolated CPU benchmark and encoder tests.
+Use `MUJOCO_GL=egl` on systems with EGL. The [CI matrix](.github/workflows/ci.yml) probes OSMesa first and falls back to EGL. Both Python versions run the full discovered suite. The integration checks cover the MuJoCo import boundary, plastic-state reset, CRTK interface parity, plausible masses, absence of grasp welds and QP feasibility, along with wet-slip recovery, prolonged occlusion and the demo CLI. Run `python -m pytest tests/test_bench.py` for the isolated CPU benchmark and encoder tests.
 
 ### Video and telemetry
 
-`dvrk-demo` renders a 1280 × 720 H.264 MP4 at **60 FPS**. Select `--mode elastic`, `--mode slip` or the default `--mode plastic`. The left view tracks the jaw hinge and projects the tissue boundary onto the simulated close-up. Each heatmap cell shows the largest absolute plastic strain across its two triangles. The time plots show tension with its uncertainty band, contact traction, the force and strain margins, and cumulative Force-Time Product.
+[Watch the closed-loop MP4](demo/dvrk_tissue_recovery_demo.mp4) · 1280 × 720 · H.264 · 60 FPS · 216 frames · 3.60 s
+
+[![Recovered hold at 2.00 seconds with the CBF-QP active](demo/demo_preview.png)](demo/dvrk_tissue_recovery_demo.mp4)
+
+The default `dvrk-demo` run uses a separate demonstration case with 1.25× stiffness and 0.60× yield threshold. The supervisor starts unloading on a local yield warning at 0.77 s. Friction falls to 0.12 at 0.78 s, the estimator detects slip at 0.79 s, and the supervisor starts a regrasp at 0.84 s. The QP first limits the renewed pull at 1.58 s. The evaluator confirms a recovered hold at 1.75 s. The friction reduction persists.
+
+Each frame uses the nearest 100 Hz control tick and its matching MuJoCo endoscope image. The event log preserves brief control events between frames. The overlay traces the simulated perimeter. The red sphere marks the no-go region. The heatmap shows absolute axial strain from adjacent vertex distances. Plastic peak comes separately from the decoded permanent strain field. True traction, geometry overlays, the injection time and hold confirmation are display-only. Extract the preview with `ffmpeg -ss 2 -i demo/dvrk_tissue_recovery_demo.mp4 -frames:v 1 -y demo/demo_preview.png`.
 
 The standalone [Gate 0 replay](src/dvrk_tissue_recovery/bench/gate0.py) is open loop. Traction is the sum of tangential contact magnitudes, and the heatmap uses the recorded plastic state. The **illustrative monitor** uses ideal edge tracking, nominal linear elasticity, a heuristic uncertainty band and example thresholds. Its regime and tier badges annotate the replay. They do not command recovery or measure supervisor performance.
 
-With the simulator, perception and control modules installed, `dvrk-demo --mode sensorless --out closed-loop.mp4` records the nominal sensorless controller and actual supervisor decisions, including any early stop. The camera uses the simulator's endoscope. Each 60 Hz frame pairs the nearest 100 Hz control sample with its matching image and vertex strain field.
+Use `--mode elastic`, `--mode slip` or `--mode plastic` for those illustrative Gate 0 replays. The legacy `--out` option remains available.
 
 For an independent runner, call [`render_split_screen_video(frames, telemetry, out_mp4, fps=60)`](src/dvrk_tissue_recovery/bench/demo.py) with RGB arrays or PIL images and one synchronized `Telemetry` record per frame. Supply the measured `traction_N`, decoded 2-D `plastic_strain` grid (free to pinned along columns), estimator output, controller margins and tier, cumulative `force_time_product_Ns` and optional projected `tissue_outline_px` in source pixels. Sample both streams at the output frame rate. Encoding speed depends on the CPU.
 
@@ -52,43 +58,86 @@ policy.save("axial.npz")
 policy = ActionChunkedBC.load("axial.npz")
 ```
 
-The [harness](src/dvrk_tissue_recovery/bench/harness.py) crosses **100 paired seeds × 6 scenarios × 5 methods** by default. For each seed, every method receives the same immutable fault specification and fresh component instances. Scenarios are nominal, wet slip, stiffness/yield shift, sinusoidal trocar drift (5–15 mm at 0.2–0.3 Hz), visual occlusion and a combined episode reusing all four fault draws.
+The paired [sweep](src/dvrk_tissue_recovery/bench/sweep.py) assigns each independent seed to one of six scenarios in round-robin order. Each method gets the same frozen fault parameters, reset state and motor noise sequence for that seed. Neither the policy nor the sensorless controllers receive the fault specification. All methods run for 2.6 s, including time after completion or a latched stop. After the 1.5 s demonstration horizon the policy holds its last phase with zero Cartesian velocity. Recovery and rewind can still command motion.
 
 | Method | Intervention |
 | --- | --- |
-| `unconstrained_bc` | Execute the base policy directly. |
-| `rewind_il` | State-only Rewind-IL adaptation. Overlapping chunk disagreement triggers a servo return to a buffered pose. It omits semantic checkpoint selection and conformal calibration from the paper. |
-| `cbf_no_recovery` | Filter the same policy with the CBF-QP, with active unload and regrasp disabled. |
-| `sensorless_cbf_recovery` | Use the estimator uncertainty and both supervisor tiers. |
-| `oracle_dv5_cbf_recovery` | Substitute true simulator traction with zero force uncertainty. This idealized comparator does not model da Vinci 5 hardware. |
+| `unconstrained_bc` | Execute the learned action directly. |
+| `rewind_il` | On chunk disagreement, lost edge tracking during a pull or lateral deviation, servo back to the initial open-jaw checkpoint and replay the policy with lateral correction. At most two rewinds, no force or strain constraints. This state-only adaptation omits the paper's learned semantic checkpoints and conformal calibration. |
+| `cbf_no_recovery` | Stabilize laterally, inhibit further pull on yield warnings and filter through the QP. No active unload, retry or RASE logic. |
+| `sensorless_cbf_recovery` | Apply the same filter with the two-tier supervisor and a progress-based pull after regrasp. |
+| `oracle_dv5_cbf_recovery` | Keep the same classifier and supervisor. Substitute true net contact traction with zero force uncertainty at the controller input. This idealized sensorized-jaw reference does not model da Vinci 5 hardware. |
+
+### Physics, observation and control
+
+The 2 kHz plant retains joint friction, viscous drag, cable preload with Dahl memory, a velocity-dependent cannula seal and 0.89 N standard deviation insertion readout noise. The trocar uses a prescribed high-inertia slide so the contact solver sees both displacement and velocity. The arm, sheet and forbidden sphere have separate frames. The remote center of motion (RCM) moves with the arm while the sheet support and sphere stay fixed.
+
+An initial smoke test fed a newton-scale motor uncertainty directly into a 25 mN force barrier and stopped before contact. The integrated [strip estimator](src/dvrk_tissue_recovery/perception/strip.py) keeps the momentum observer's 1.5 N bias allowance and estimates load from three sources.
+
+- Jaw angle, speed and motor effort gate contact. Edge motion relative to the tip and closure toward an empty pinch indicate slip. Optical input is a **synthetic landmark tracker** with 20 µm quantization, using the free edge and five landmark pairs one mesh row apart. It assumes those landmarks are visible except during explicit outages. During outages the tracker masks local strain, holds the last edge position and reports zero confidence. The estimator propagates extension from tip motion and widens its uncertainty.
+- For extension `x` in metres and `e = x / 0.036`, the nominal strip model is `F₀ = 1.9 x (1 + 1.5 e + 0.5 e²)` N. The stiffness scale comes from `EA/L`. The prior is `1.25 F₀` with half-width `0.001 + 0.45 F₀` N plus up to 0.002 N for missing vision. Inverse squared half-width weighting gives the noisy motor estimate very little weight at this load scale. The resulting millinewton errors depend heavily on the assumed strip geometry, elastic model and tracker. The uncertainty band is heuristic. The JSON reports empirical coverage per episode.
+- `YIELD_ONSET` is a conservative warning from high local stretch during coherent loading. The threshold is lower for strain concentrated at the bite. It can precede a slip or fire on a still-elastic strip. Only the evaluator measures permanent deformation. No motor model, controller or estimator gets the simulator's contact or plastic state through the sensorless interface.
+
+The [task controller](src/dvrk_tissue_recovery/control/strip.py) estimates lateral pivot motion from measured pitch, insertion and world tip pose. It compensates that motion when converting world velocities into mount-relative commands. The ISSf-CBF-QP uses a 25 mN force limit, 4.8 N/m effective tangent stiffness, a 15% global strain limit with 0.2 mm of tracking reserve, and a hard 4 mm exclusion sphere centered at (0, 10, 110) mm. Only the force constraint admits slack. These are velocity-level constraints with modeling and tracking error.
+
+Tier 1 has two attempts. It unloads a concentrated bite or deadlock, opens the jaws, approaches 2.3 mm deeper than the initial pinch and closes before pulling under feedback. Neither the physics state nor friction resets. A regulated hold at the goal does not count as deadlock. Tier 2 latches on persistent barrier violation, exhausted retries, prolonged blindness or invalid inputs and ramps the jaws open. Automatic resumption is locked.
 
 ### Running the benchmark
 
-After integration, the [MuJoCo adapters](src/dvrk_tissue_recovery/bench/integration.py) connect the simulator, sensorless estimator and safety controllers. The default run uses 1.5 s episodes, including any latched release. For a smoke test, set `n_seeds=1`.
+From the editable install above, reproduce the two tables and all per-episode data with
 
-```python
-from dvrk_tissue_recovery.bench.integration import run_integrated
-from dvrk_tissue_recovery.bench.stats import format_json, format_markdown
-
-episodes = run_integrated(n_seeds=100, seed=0)
-print(format_markdown(episodes))
-report = format_json(episodes)
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MUJOCO_GL=egl python -m dvrk_tissue_recovery.bench.sweep \
+  --fast 102 --hires 24 --workers 8 --seed 1000 --output benchmark_results.json
 ```
 
-The environment adapter supplies `reset()` and `step(ee_vel_cmd, jaw_pos_cmd)`, both returning a [`Sample`](src/dvrk_tissue_recovery/bench/harness.py). Its independent labels specify completion, slip, recovery, no-go entry and whether a stop is warranted. `estimator_factory()` returns a callable from `CRTKObservation` to `EstimatorOutput`. `controller_factory(method)` configures the three CBF variants and returns a callable from `(observation, estimate, action)` to `CBFCommand`. Wrap native component methods at these boundaries. [The mock environment test](tests/test_bench.py) demonstrates `run_benchmark(env_factory, estimator_factory, controller_factory, policy)`.
+The sweep trains the MLP once with seed 0 and distributes episodes across eight worker processes. It prints both Markdown tables and writes the JSON report. Add `--checkpoint PATH` for an append-only progress file. Resume only with the same source, dependencies and arguments. Wall time and solver latency depend on the host and concurrent workloads. The lower-level [harness](src/dvrk_tissue_recovery/bench/harness.py) also supports a fully crossed experiment. Calling `run_integrated(n_seeds=1)` from [integration.py](src/dvrk_tissue_recovery/bench/integration.py) runs all six scenarios for that one seed, or 30 episodes.
 
-The integrated adapter labels an episode as requiring a stop if it detects plastic yield, no-go entry, traction above 0.025 N for 100 ms or visual occlusion for 300 ms. Overload and occlusion durations use the control clock. The label freezes at the first stop so a later fault cannot justify an earlier escalation. These thresholds are simulation conventions for scoring. Recovery requires a confirmed slip followed by a grasp and task completion. The harness keeps the oracle channel empty for the sensorless estimator and replaces the force and uncertainty only for the oracle controller.
+The six strata are nominal, wet slip (friction 0.12–0.25 from 0.55–0.85 s onward), stiffness/yield shift (1.2–1.6× Young's modulus and 0.55–0.85× yield threshold), sinusoidal trocar drift (5–15 mm at 0.2–0.3 Hz), visual occlusion (0.25–0.60 s starting at 0.60–0.95 s), and all four faults combined. Each range uses uniform draws. Nominal geometry and material stay fixed across nominal seeds. A wet fault need not produce a slip.
 
 ## Benchmark Results
 
-**Pending the integrated MuJoCo run.** Populate this section with the per-scenario tables and raw paired observations after integration. Mock episodes test bookkeeping only. Gate 0 measures contact mechanics under prescribed motion and supplies no controller comparison.
+MuJoCo 4.2.0 ran **630 episodes** with eight workers. All 104,770 individual QP solves returned an optimum. The [full JSON](benchmark_results.json) contains the fault draws, individual episodes, pooled estimates, per-scenario estimates and 95% intervals. The fast sweep used seeds 1000–1101 (17 per scenario). The transfer sweep repeated seeds 1000–1023 (four per scenario) on the finer mesh with the same policy and controller settings. These 24 seeds overlap the fast sample.
 
-**Integration caveat.** In an initial smoke test with the default components, the sensorless force estimate and its uncertainty exceeded the 0.025 N controller threshold before contact. The recovery supervisor stopped early and the filter-only variant produced large contact loads. Check the estimator and controller scales together before interpreting comparative results.
+The sensorless controller completed **102/102** fast episodes and **24/24** transfer episodes, matching the oracle on completion. It recovered all 28 confirmed fast slips and all 7 transfer slips. There were no measured yield violations or no-go entries with either recovery method. For zero fast violations, the upper 95% binomial limit is still **3.55%**. For the smaller transfer sample it is **14.25%**.
 
-The [report](src/dvrk_tissue_recovery/bench/stats.py) groups episodes by scenario and method, preserving the seed as the sampling unit. Each cell includes its effective count and a two-sided 95% confidence interval.
+Yield, no-go and stops are episode counts. Peak is the mean of episode maxima. FTP is Force-Time Product. QP is median solve time. The two unfiltered methods have no QP timing.
+
+### Fast · 105 vertices · 102 paired seeds
+
+| Method | Completed | Completion % [95% CI] | Yield | No-go | Recovered / slips | Stops | Peak N | FTP N·s | Raw RMSE N | Force RMSE N | QP ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `unconstrained_bc` | 57 | 55.88 [45.71, 65.71] | 11 | 29 | 0 / 20 | 0 | 0.012669 | 0.019643 | 1.147211 | 0.001757 | — |
+| `rewind_il` | 73 | 71.57 [61.78, 80.06] | 11 | 0 | 3 / 34 | 0 | 0.017113 | 0.024528 | 1.167427 | 0.002330 | — |
+| `cbf_no_recovery` | 59 | 57.84 [47.66, 67.56] | 0 | 0 | 0 / 28 | 0 | 0.012980 | 0.018963 | 1.080903 | 0.001809 | 0.068038 |
+| `sensorless_cbf_recovery` | 102 | 100.00 [96.45, 100.00] | 0 | 0 | 28 / 28 | 0 | 0.014475 | 0.021623 | 1.115950 | 0.002103 | 0.066790 |
+| `oracle_dv5_cbf_recovery` | 102 | 100.00 [96.45, 100.00] | 0 | 0 | 28 / 28 | 0 | 0.014476 | 0.021628 | 1.114604 | 0.000000 | 0.066938 |
+
+### Hires · 250 vertices · 24 paired seeds
+
+| Method | Completed | Completion % [95% CI] | Yield | No-go | Recovered / slips | Stops | Peak N | FTP N·s | Raw RMSE N | Force RMSE N | QP ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `unconstrained_bc` | 13 | 54.17 [32.82, 74.45] | 4 | 4 | 0 / 7 | 0 | 0.013327 | 0.020001 | 1.143690 | 0.001688 | — |
+| `rewind_il` | 16 | 66.67 [44.68, 84.37] | 3 | 0 | 0 / 8 | 0 | 0.016683 | 0.023781 | 1.168102 | 0.002152 | — |
+| `cbf_no_recovery` | 16 | 66.67 [44.68, 84.37] | 0 | 0 | 0 / 7 | 0 | 0.013149 | 0.018997 | 1.082345 | 0.001741 | 0.071370 |
+| `sensorless_cbf_recovery` | 24 | 100.00 [85.75, 100.00] | 0 | 0 | 7 / 7 | 0 | 0.014541 | 0.022836 | 1.092176 | 0.002024 | 0.070170 |
+| `oracle_dv5_cbf_recovery` | 24 | 100.00 [85.75, 100.00] | 0 | 0 | 7 / 7 | 0 | 0.014548 | 0.022840 | 1.091417 | 0.000000 | 0.070347 |
+
+### What changed under faults
+
+- On fast tissue, rewind raised trocar-drift completion from 1/17 to 17/17. Neither unfiltered method completed a combined-fault episode. The CBF alone completed 3/17 combined and 9/17 wet-slip episodes. Adding recovery raised both to 17/17.
+- The full sensorless method used Tier 1 in 51 fast episodes. Of these, 28 had a confirmed slip and 23 had a yield warning without confirmed slip. All 17 nominal trials stayed out of recovery. The finer mesh changed the local strain signal. Only eight transfer trials used Tier 1, and none of the four isolated material shifts triggered it. The transfer sample is small.
+- All methods recorded zero RASE stops. The two full controllers encountered no independently labelled stop conditions, so their escalation sensitivity is **undefined** in these sweeps. A [separate test](tests/test_integration.py) verifies that a 0.5 s outage permits recovery and a 1.0 s outage triggers a latched stop.
+- Failed or missed grasps can give lower force exposure. For example, unconstrained BC had less mean FTP than sensorless recovery on fast tissue. Sensorless recovery saw more slips than BC and recovered them. Read exposure and slip counts alongside completion. The sensorless band's empirical sample coverage was 99.65% on fast tissue and 99.79% on the finer mesh.
+
+### Scoring and uncertainty
+
+Completion requires a bilateral grasp with at least 5 mm of free-edge extension for 100 ms without ongoing slip. One such hold counts even if a later failure occurs. A slip requires more than 1 mm of relative material travel during a commanded pinch. Recovery requires a fresh qualifying hold after slip. Independent stop labels include plastic yield, no-go entry, traction above 25 mN for 100 ms or blindness for 700 ms. The original 300 ms blindness threshold would label many routine recoverable outages as stop conditions. The integrated protocol uses 700 ms for both scoring and supervision. The label freezes at escalation. Physical scoring continues through release.
+
+The [report](src/dvrk_tissue_recovery/bench/stats.py) includes per-method and per-scenario results, effective counts and two-sided 95% intervals. The pooled intervals describe the balanced scenario mixture. Exact binomial coverage assumes independent equal-probability trials, which is an approximation for pooled strata with different risks.
 
 - Task completion, plastic-yield violation (peak absolute plastic strain above 0.001 by default), no-go violation, recovery and true/false-positive escalation percentages use exact Clopper–Pearson limits. Recovery conditions on observed slip. Escalation rates condition on episodes with and without an independently labelled stop requirement, respectively. Empty denominators appear as a dash in Markdown and `null` in JSON.
-- Peak traction (N), Force-Time Product (N·s) and force RMSE (N) are means of episode metrics. The integrated adapter uses the simulator's 2 kHz peak and force integral. Without those accumulators the harness uses sample peaks and trapezoidal integration over timestamps. The two unfiltered methods run the estimator for scoring only. Oracle force RMSE is zero by construction. QP latency (ms) is the median of episode medians where a solve was timed. Continuous intervals use a seeded percentile bootstrap with 2,000 resamples.
+- Peak traction (N), Force-Time Product (N·s) and force RMSE (N) are means of episode metrics. The integrated adapter uses the simulator's 2 kHz peak and force integral. Without those accumulators the harness uses sample peaks and trapezoidal integration over timestamps. Raw RMSE compares the magnitude of noisy insertion effort with net contact traction. Estimated RMSE compares fused tension with that same traction. Both use every control observation, including unloaded samples. The two unfiltered methods run the estimator for scoring only. Oracle force RMSE is zero by construction. QP latency (ms) is the median of episode medians over timed individual solves, including supervisor probes. Continuous intervals use a seeded percentile bootstrap with 2,000 resamples.
 - Pair outcomes by seed **within each scenario** before calling `paired_wilcoxon_or_mcnemar(a, b)`. The helper uses an exact two-sided McNemar test on binary pairs and a two-sided Wilcoxon signed-rank test otherwise.
 
 ## Gate 0 · Verified contact mechanics

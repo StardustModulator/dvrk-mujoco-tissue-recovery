@@ -137,7 +137,7 @@ class RobustISSfCBFQP:
         eps_max: float = 0.32, K_eff: float = 2., rest_length_m: float = 0.036,
         v_max: float = 0.04, w_slack: float = 1e4, issf_gain: float = 1e-4,
         alpha_force: float = 20., alpha_strain: float = 20., alpha_nogo: float = 20.,
-        fixtures: Sequence[Fixture] = (),
+        fixtures: Sequence[Fixture] = (), strain_reserve_m: float = 0.,
     ) -> None:
         if not all(0 < x < inf for x in (F_max, eps_max, rest_length_m, v_max,
                                           w_slack, alpha_force, alpha_strain, alpha_nogo)):
@@ -148,6 +148,9 @@ class RobustISSfCBFQP:
         self.F_max, self.eps_max, self.K_eff = F_max, eps_max, K_eff
         self.v_max, self.rest_length_m = v_max, rest_length_m
         self.alpha_force, self.alpha_strain, self.alpha_nogo = alpha_force, alpha_strain, alpha_nogo
+        if not 0 <= strain_reserve_m < eps_max * rest_length_m:
+            raise ValueError("Invalid tracking reserve")
+        self.strain_reserve_m = strain_reserve_m
         self.issf_gain = issf_gain
         self.fixtures = tuple(fixtures)
 
@@ -209,7 +212,8 @@ class RobustISSfCBFQP:
                 jaw = jaw_nom
                 target = np.empty(4)
                 target[:3], target[3] = _vector(u_nom), 0.
-                self._b[_STRAIN] = self.alpha_strain * self.rest_length_m * h_strain
+                self._b[_STRAIN] = self.alpha_strain * (
+                    self.rest_length_m * h_strain - self.strain_reserve_m)
                 self._A[_FORCE, :3] = k * self.pull_axis
                 self._b[_FORCE] = self.alpha_force * h_force - self.issf_gain * k**2
                 if not np.isfinite(self._b).all():

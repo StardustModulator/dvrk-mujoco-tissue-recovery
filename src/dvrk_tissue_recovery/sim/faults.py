@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from math import isfinite, pi, sin
+from math import cos, isfinite, pi, sin
 
 import numpy as np
 
 from ..contracts import FaultSpec, VisualEdgeObservation
+from .kinematics import MOUNT
 
 
 class FaultInjector:
@@ -57,7 +58,11 @@ class FaultInjector:
             self._model.flex_friction[0, 0] = s.wet_slip_mu
             self._model.geom_friction[self._pads, 0] = s.wet_slip_mu
             self._wet = True
-        data.mocap_pos[0, 1] = self.drift_m(data.time)
+        # Pose-only motion would omit mount speed from the contact Jacobian.
+        omega = 2 * pi * s.trocar_drift_freq_hz
+        data.qpos[MOUNT] = self.drift_m(data.time)
+        data.qvel[MOUNT] = (s.trocar_drift_amp_m * omega * cos(omega * data.time)
+                            if s.trocar_drift else 0.)
 
     def visual(self, edge: VisualEdgeObservation) -> VisualEdgeObservation:
         s = self.spec
@@ -67,6 +72,6 @@ class FaultInjector:
             pos = self._visible.edge_pos_m if self._visible else np.zeros(3)
             stretch = self._visible.stretch_m if self._visible else 0.
             return replace(edge, edge_pos_m=pos.copy(), edge_vel_mps=np.zeros(3),
-                           stretch_m=stretch, occluded=True, confidence=0.)
+                           stretch_m=stretch, local_strain=None, occluded=True, confidence=0.)
         self._visible = replace(edge, edge_pos_m=edge.edge_pos_m.copy())
         return edge

@@ -35,6 +35,7 @@ class GroundTruthEvaluator:
         self.nogo_violated = self.clearance_m < 0
         self.slip_occurred = self.slipping = self.completed = self.grasped = False
         self._marker0 = None
+        self.recovered = False
         self._hold_s = 0.
         self.stretch_m = 0.
 
@@ -103,6 +104,8 @@ class GroundTruthEvaluator:
         held = self.grasped and not self.slipping and self.stretch_m >= .005
         self._hold_s = self._hold_s + dt if held else 0.
         self.completed |= self._hold_s >= .1
+        # A completion latched before a slip cannot count as a recovery.
+        self.recovered |= self.slip_occurred and self._hold_s >= .1
 
     @property
     def plastic_yield_violated(self) -> bool:
@@ -115,4 +118,4 @@ class GroundTruthEvaluator:
                     plastic_yield_violated=self.plastic_yield_violated,
                     nogo_clearance_m=self.clearance_m, min_clearance_m=self.min_clearance_m,
                     nogo_violated=self.nogo_violated, slip_occurred=self.slip_occurred,
-                    grasped=self.grasped, stretch_m=self.stretch_m, completed=self.completed)
+                    recovered=self.recovered, grasped=self.grasped, stretch_m=self.stretch_m, completed=self.completed)
