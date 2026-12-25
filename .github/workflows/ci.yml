@@ -37,4 +37,4 @@ jobs:
             echo "MUJOCO_GL=egl" >> "$GITHUB_ENV"
           fi
       - name: Run all simulator, CRTK, import firewall, perception, QP and benchmark tests
-        run: python -m pytest
+        run: python -m pytest -m "slow or not slow"

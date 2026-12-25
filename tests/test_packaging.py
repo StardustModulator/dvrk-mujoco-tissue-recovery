@@ -1,4 +1,5 @@
 """Exercise the built distribution without inheriting an editable source tree."""
+from importlib.util import find_spec
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,12 +13,17 @@ def test_installed_wheel_loads_models(tmp_path):
                     ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
     for name in ("pyproject.toml", "README.md", "LICENSE", "NOTICE"):
         shutil.copy2(root / name, project)
-    pip = [sys.executable, "-I", "-m", "pip"]
-    subprocess.run([*pip, "wheel", "--no-index", "--no-deps", "--no-build-isolation",
-                    str(project)], cwd=tmp_path, check=True)
+    if find_spec("pip") is not None:
+        installer = [sys.executable, "-I", "-m", "pip"]
+        build = [*installer, "wheel", "--no-index", "--no-deps", "--no-build-isolation"]
+    else:
+        installer = ["uv", "pip"]
+        build = ["uv", "build", "--wheel", "--python", sys.executable,
+                 "--no-build-isolation", "--out-dir", str(tmp_path)]
+    subprocess.run([*build, str(project)], cwd=tmp_path, check=True)
     wheel, = tmp_path.glob("*.whl")
     target = tmp_path / "installed"
-    subprocess.run([*pip, "install", "--no-index", "--no-deps", "--target", str(target),
+    subprocess.run([*installer, "install", "--no-index", "--no-deps", "--target", str(target),
                     str(wheel)], cwd=tmp_path, check=True)
     # A stray editable install or PYTHONPATH must not mask an incomplete wheel.
     smoke = """

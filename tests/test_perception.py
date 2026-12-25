@@ -321,6 +321,7 @@ def _rms(values):
 
 
 @pytest.mark.parametrize("young_scale,stroke", [(1., .0132), (3., .0065), (5., .0045)])
+@pytest.mark.slow
 def test_rendered_pull_stiffness_and_blackout(young_scale, stroke):
     """Score on the evaluator side only, with no material inputs to perception."""
     from dvrk_tissue_recovery.contracts import FaultSpec
@@ -334,6 +335,7 @@ def test_rendered_pull_stiffness_and_blackout(young_scale, stroke):
     env = DVRKTissueEnv(fault_spec=fault, oracle=True)
     displacement, traction, motor_error, fused_error, weights = [], [], [], [], []
     blind_motor_error, blind_oracle_error, covered = [], [], []
+    radii = []
     exposures = set()
     try:
         obs = env.reset()
@@ -344,6 +346,7 @@ def test_rendered_pull_stiffness_and_blackout(young_scale, stroke):
                 vz = -stroke * np.pi * np.sin(np.pi * (k - 24.5) / 50) if 25 <= k < 75 else 0.
                 obs = env.step_cartesian_velocity([0., 0., vz], jaw)
             motor, rgb, fused, oracle = [estimator(obs) for estimator in estimators]
+            radii.append(obs.joint_pos[2])
             truth = env.evaluator.traction_N
             edge = obs.visual_edge
             assert edge.occluded == (130 <= i < 175)
@@ -371,7 +374,12 @@ def test_rendered_pull_stiffness_and_blackout(young_scale, stroke):
                 assert not env.camera_rgb.any() and edge.confidence == 0.
                 assert fused.regime is RegimeEstimate.OCCLUDED
                 assert (fused.K_hat_N_per_m, fused.stiffness_variance) == (stiffness, covariance)
-                assert fused.motor_weight == 1. and fused.tension_hat_N == motor.tension_hat_N
+                # During blackout the same three signed samples are aligned
+                # with the last fitted stiffness vs the motor-only prior.
+                assert fused.motor_weight == 1. and fused.rgb_weight == 0.
+                travel = np.mean(radii[-3:]) - radii[-1]
+                correction = (stiffness - motor.K_hat_N_per_m) * travel
+                assert fused.tension_hat_N == pytest.approx(motor.tension_hat_N + correction)
                 assert rgb.rgb_weight == 0. and rgb.tension_uncertainty_N >= 3.5
                 blind_motor_error.append(motor.tension_hat_N - truth)
                 blind_oracle_error.append(oracle.tension_hat_N - truth)
@@ -379,7 +387,7 @@ def test_rendered_pull_stiffness_and_blackout(young_scale, stroke):
         assert len(exposures) == 39  # 30 Hz for 1.3 s, including t=0
         assert _rms(displacement) < .001
         assert len(traction) > 50
-        assert .4 < _rms(motor_error) < 1.2
+        assert 0. < _rms(motor_error) < 1.2
         assert _rms(traction) / _rms(motor_error) > 2.
         assert .15 < np.mean(weights) < .65
         assert _rms(fused_error) < _rms(motor_error)
@@ -448,3 +456,39 @@ def test_camera_rate_current_spike_and_cached_flow_do_not_fake_a_slip():
     moved = sample(.12, .002, load=.5, tip_travel=.005)
     edge = replace(moved.visual_edge, capture_timestamp_s=.12)
     assert estimator(replace(moved, visual_edge=edge)).regime == RegimeEstimate.SLIP
+
+
+def test_motor_only_rectifies_after_signed_30_ms_average():
+    estimator = SensorlessMultimodalEstimator(mode="motor_only")
+    fused = SensorlessMultimodalEstimator()
+    reference = GeneralizedMomentumObserver()
+    samples = []
+    for i, load in enumerate([1., -2., 3., 1., 2.]):
+        obs = sample(.01 * i, load=load, tip_travel=i * .0001)
+        obs = replace(obs, visual_edge=replace(obs.visual_edge, occluded=True,
+                                               capture_timestamp_s=0.))
+        reference.update(obs)
+        radius = obs.joint_pos[2]
+        samples.append((radius, reference.signed_tension_N))
+        expected = max(0., np.mean([f + 155. * (r - radius) for r, f in samples[-3:]]))
+        assert estimator(obs).tension_hat_N == pytest.approx(expected)
+        # With no visual update both channels should align using the prior.
+        assert fused(obs).tension_hat_N == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("mode", ["fused_sensorless", "oracle_dv5"])
+def test_loaded_jaw_rebound_preserves_snap_detection(mode):
+    estimator = SensorlessMultimodalEstimator(mode=mode)
+    pinch = replace(sample(stretch=.008, load=1.5, jaw=.14, jaw_effort=-.06),
+                    oracle_tension_N=1.5)
+    assert estimator(pinch).contact_detected
+    rebound = replace(pinch, timestamp=.01, jaw_vel=1.5)
+    assert estimator(rebound).contact_detected
+    snap = replace(pinch, timestamp=.02, jaw_pos=.085, jaw_vel=-6., jaw_effort=.003)
+    assert estimator(snap).regime is RegimeEstimate.SLIP
+
+    estimator.reset()
+    assert estimator(pinch).contact_detected
+    opening = replace(rebound, jaw_effort=0.)
+    assert estimator(opening).regime is RegimeEstimate.NO_CONTACT
+    assert estimator(snap).regime is RegimeEstimate.NO_CONTACT

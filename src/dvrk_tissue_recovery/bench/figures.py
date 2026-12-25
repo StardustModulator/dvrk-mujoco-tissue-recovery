@@ -15,7 +15,7 @@ SENSORLESS = "sensorless_cbf_recovery"
 ORACLE = "oracle_dv5_cbf_recovery"
 METHODS = {
     "unconstrained_bc": "Unconstrained BC",
-    "rewind_il": "Rewind-IL",
+    "rewind_il": "Conformal Rewind Baseline",
     "cbf_no_recovery": "CBF only",
     SENSORLESS: "Sensorless + CBF",
     ORACLE: "DV5 oracle + CBF",
@@ -68,7 +68,7 @@ def _completion(p, summary, confidence):
     _panel(p, x, 122, 1, "crosshair", "Task completion",
            f"All trials, including protective stops. Whiskers show {confidence} exact intervals.", 614)
     _method_labels(p, x)
-    left, right = x+241, x+620
+    left, right = x+316, x+610
     for v in range(0, 101, 25):
         a = left+(right-left)*v/100
         p.dash(a, 277, a, 580, RULE)
@@ -88,7 +88,7 @@ def _completion(p, summary, confidence):
                 p.circle(b, h, 6, color, color)
             else:
                 p.box(b-5, h-5, b+5, h+5, CARD, color, 0, 2)
-            p.mono(column, y, f"{mean:.2f}%", 18, color, bold=True, anchor="rm")
+            p.mono(column, y, f"{mean:.3f}%", 18, color, bold=True, anchor="rm")
 
 
 def _ceiling(value):
@@ -106,8 +106,8 @@ def _loads(p, summary):
     _method_labels(p, x)
     for col, (key, name) in enumerate((("peak_traction_N", "Peak traction (N)"),
                                        ("force_time_product_Ns", "FTP (N·s)"))):
-        left = x+234+col*302
-        right = left+191
+        left = x+316+col*265
+        right = left+165
         p.text(left, 252, name, 19, bold=True)
         maximum = _ceiling(max(summary[mesh][method][key]["estimate"]
                                for method in METHODS for mesh, _, _ in MESHES))
@@ -118,9 +118,9 @@ def _loads(p, summary):
                 value = summary[mesh][method][key]["estimate"]
                 p.line([(left+1, h), (right, h)], RULE, 1)
                 if value:
-                    p.line([(left+1, h), (left+191*value/maximum, h)], color, 9)
+                    p.line([(left+1, h), (left+(right-left)*value/maximum, h)], color, 9)
                 places = 4 if maximum < .1 else 3
-                p.mono(left+284, h, f"{value:.{places}f}", 17, color, bold=True, anchor="rm")
+                p.mono(left+248, h, f"{value:.{places}f}", 17, color, bold=True, anchor="rm")
         p.line([(left, 580), (right, 580)])
         p.mono(left, 596, "0", 15)
         p.mono(right, 596, f"{maximum:g}", 15, anchor="rm")
@@ -132,8 +132,8 @@ def _rate(p, right, y, metric, color):
         p.mono(right, y, "No cases", 18, MUTED, anchor="rm")
         return
     value, lo, hi = values
-    p.mono(right, y-9, f"{value:.1f}%  (n={metric['n']})", 18, color, bold=True, anchor="rm")
-    p.mono(right, y+15, f"[{lo:.1f}, {hi:.1f}]", 16, MUTED, anchor="rm")
+    p.mono(right, y-9, f"{value:.3f}%  (n={metric['n']})", 18, color, bold=True, anchor="rm")
+    p.mono(right, y+15, f"[{lo:.3f}, {hi:.3f}]", 16, MUTED, anchor="rm")
 
 
 def _rase(p, summary, confidence):

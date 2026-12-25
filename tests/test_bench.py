@@ -54,6 +54,7 @@ def test_bc_does_not_cross_demo_boundaries():
         ActionChunkedBC().act(x[0])
 
 
+@pytest.mark.slow
 def test_closed_loop_demos_and_time_free_policy():
     policy = ActionChunkedBC().fit(scripted_demos())
     x, y = next(scripted_demos(1, seed=999))
@@ -209,6 +210,7 @@ def controller_factory(method):
     return control
 
 
+@pytest.mark.slow
 def test_five_way_paired_benchmark_and_reports():
     envs = []
 
@@ -294,6 +296,7 @@ def test_rewind_commands_a_return_to_checkpoint():
     assert result.extra["rewinds"] == 1 and env.actions[-1][0][0] < 0
 
 
+@pytest.mark.slow
 def test_harness_does_not_clock_or_truncate_bc_actions():
     class Shifted(MockEnv):
         def _sample(self):
@@ -312,6 +315,7 @@ def test_harness_does_not_clock_or_truncate_bc_actions():
         assert jaw == opening
 
 
+@pytest.mark.slow
 def test_early_recovery_is_not_carried_through_failure_or_truncation():
     class LateLoss(MockEnv):
         def _sample(self):
@@ -359,6 +363,7 @@ def test_conformal_rewind_restores_latest_verified_grasp():
     np.testing.assert_array_equal(monitor.act(observed(.0051), chunk), chunk[0])
 
 
+@pytest.mark.slow
 def test_latched_stop_keeps_releasing_and_scores_physics_substeps():
     class ReleaseEnv(MockEnv):
         def _sample(self):
@@ -381,6 +386,7 @@ def test_latched_stop_keeps_releasing_and_scores_physics_substeps():
     assert result.peak_traction_N == .6 and result.force_time_product_Ns == .09
 
 
+@pytest.mark.slow
 def test_render_split_screen_60_fps(tmp_path):
     data = [Telemetry(i/60, np.full((4, 20), .001*i), .02*i, .002, .01*i, .1-i*.05,
                       .04-i*.02, .01*i/60, RegimeEstimate.SLIP, tier,

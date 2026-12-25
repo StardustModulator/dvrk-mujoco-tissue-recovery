@@ -3,11 +3,12 @@ from functools import lru_cache
 from math import cos, hypot, pi, sin
 import subprocess
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 PAPER, CARD, GRID = "#F6F2E9", "#FCF9F2", "#E6DFD0"
 INK, MUTED, RULE = "#1C1B19", "#5C584F", "#CFC7B6"
 BLUE, RUST, GREEN, GOLD = "#24557A", "#C4532F", "#2E6F52", "#B57C1E"
+KEEP_OUT_RGBA = tuple(v / 255 for v in ImageColor.getrgb(BLUE)) + (.42,)
 TINT = {BLUE: "#E3EEF5", RUST: "#F9E4DC", GREEN: "#E6F1EB", GOLD: "#F8EED8"}
 FAMILIES = {
     "ui": ("Anthropic Sans", "Instrument Sans", "Plus Jakarta Sans", "Inter"),

@@ -123,9 +123,13 @@ class _GraspTracker:
             self._jaw - obs.jaw_pos > 0.025
             or (obs.jaw_pos < 0.03 and (obs.jaw_vel < -0.5 or self._jaw - obs.jaw_pos > 0.01))
         )
-        closed = obs.jaw_pos < .18 and obs.jaw_vel < .25
         thick = obs.jaw_pos > .08
         resisted = use_jaw_effort and obs.jaw_effort < (-.003 if thick else -.00005)
+        # A loaded pinch can rebound just before it collapses. Keep the
+        # previous grasp while the motor still resists opening, so the
+        # next sample can resolve the snap. Free opening clears history.
+        loaded = self._jaw is not None and thick and resisted
+        closed = obs.jaw_pos < .18 and (obs.jaw_vel < .25 or loaded)
         contact = closed and (resisted or (self._jaw is not None and thick)
                               or (stretch > .00015 and (not use_jaw_effort or not thick)))
         if self._jaw is not None and self._jaw > .08 and not thick:
@@ -300,9 +304,9 @@ class SensorlessMultimodalEstimator:
                 self.rls.update(edge.stretch_m, result.tension_hat_N, variance)
             return replace(result, K_hat_N_per_m=self.rls.K_hat, stiffness_variance=self.rls.P)
 
-        motor = motor_width = 0.
+        motor_width = 0.
         if self.mode != "rgb_only":
-            motor, motor_width = self.observer.update(obs)
+            _, motor_width = self.observer.update(obs)
             # Preserve the sign for tangent fits and RLS even at zero load.
             signed = self.observer.signed_tension_N
             if self.mode == "motor_only" or edge.capture_timestamp_s is not None:
@@ -322,6 +326,8 @@ class SensorlessMultimodalEstimator:
                                       use_vision=self.mode != "motor_only")
         if not result.contact_detected:
             self._efforts.clear()
+        # Rectify after the same signed time average used for fusion.
+        motor = max(0., signed) if result.contact_detected else 0.
         if self.mode == "motor_only":
             return replace(result, tension_hat_N=motor, motor_weight=1.,
                            K_hat_N_per_m=self.rls.K_hat, stiffness_variance=self.rls.P)

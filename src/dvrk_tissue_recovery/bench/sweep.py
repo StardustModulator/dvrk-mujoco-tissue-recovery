@@ -34,6 +34,7 @@ COMPARISONS = [(method, baseline) for method in (SENSORLESS, ORACLE)
                for baseline in METHODS[:3]] + [(SENSORLESS, ORACLE)]
 SINGLE_CHANNELS = ("motor_only", "rgb_only")
 ABLATION_SEEDS = {"fast": 16, "hires": 8}
+DEFAULT_WORKERS = 4
 COUNTERS = ("qp_solves", "qp_failures", "nan_count")
 
 
@@ -144,7 +145,7 @@ def _restore(checkpoint, jobs, results):
     return count
 
 
-def run_sweep(fast=80, hires=24, seed=1000, workers=8, checkpoint=None):
+def run_sweep(fast=80, hires=24, seed=1000, workers=DEFAULT_WORKERS, checkpoint=None):
     if min(fast, hires, workers) < 1:
         raise ValueError("Expected positive counts")
     offset = seed - SEED_BASE["fast"] if seed >= SEED_BASE["fast"] else seed
@@ -289,7 +290,7 @@ def main(argv=None):
     parser.add_argument("--fast", type=int, default=80)
     parser.add_argument("--hires", type=int, default=24)
     parser.add_argument("--seed", type=int, default=1000)
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--output", type=Path, default=Path("benchmark_results.json"))
     parser.add_argument("--checkpoint", type=Path,
                         help="Append or resume a partial run. Use only with identical code and settings.")

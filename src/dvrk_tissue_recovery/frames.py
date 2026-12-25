@@ -1,17 +1,23 @@
 """Render measured Gate 0 states with a common vertical scale and a jaw detail."""
 import numpy as np
 import mujoco as mj
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
+from .bench.ink import BLUE, CARD, GRID, INK, KEEP_OUT_RGBA, MUTED, RULE, RUST, Sheet
 from .sim.arm import require
 from .sim.trial import STATE
 
 HEIGHT, WIDTH = 672, 864
 SPAN, CENTER = .080, .122
-PAPER = "#101c2a"
-INK = "#eff5fc"
-MUTED = "#a9c0cf"
-TEAL = "#75e0d4"
+
+
+def _style_keep_out(scene, model):
+    """Recolor only the display copy, leaving the RGB sensor unchanged."""
+    zone = model.geom("no_go").id
+    for geom in scene.geoms[:scene.ngeom]:
+        if geom.objtype == mj.mjtObj.mjOBJ_GEOM and geom.objid == zone:
+            geom.rgba[:] = KEEP_OUT_RGBA
+            break
 
 
 def render(renderer, trial, phase, detail=False):
@@ -36,6 +42,7 @@ def render(renderer, trial, phase, detail=False):
     cam.lookat[:] = [0, 0, z]
     renderer.update_scene(d, camera=cam, scene_option=opt)
     sc = renderer.scene
+    _style_keep_out(sc, m)
     for eye in sc.camera:
         eye.frustum_top, eye.frustum_bottom = span/2, -span/2
         eye.frustum_far = .115
@@ -47,52 +54,53 @@ def render(renderer, trial, phase, detail=False):
     return Image.fromarray(rgb)
 
 
-def label(draw, xy, value, size, color=INK, bold=False, anchor="lm"):
-    try:
-        font = ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", size)
-    except OSError:
-        font = ImageFont.load_default(size=size)
-    draw.text(xy, value, font=font, fill=color, anchor=anchor)
+def _plate(number, title):
+    page = Sheet(1440, 1000)
+    page.mono(36, 47, f"{number:02}", 31, BLUE, bold=True)
+    page.text(106, 47, title, 35, bold=True)
+    page.mono(1404, 47, "dVRK   /   CLASSIC PSM     +     FLEX 2D", 19, BLUE, bold=True, anchor="rm")
+    page.line([(36, 93), (1404, 93)], RULE)
+    return page
+
+
+def _viewport(page, view, x, top):
+    page.paste(view, x, top)
+    page.box(x, top, x+view.width, top+view.height, None, INK, 0, 2)
 
 
 def save_frame(renderer, trial, root, filename, title, comparisons, detail_phase, stats):
-    page = Image.new("RGB", (1440, 1000), PAPER)
-    draw = ImageDraw.Draw(page)
-    label(draw, (36, 47), f"0{filename[0]}    {title}", 35, bold=True)
-    label(draw, (1404, 47), "dVRK   /   CLASSIC PSM     +     FLEX 2D", 19, TEAL, True, "rm")
-    draw.line((36, 93, 1404, 93), fill="#365061")
+    page = _plate(int(filename[0]), title)
     top = 151
     for i, (phase, caption) in enumerate(comparisons):
         x = 36 + i*252
         sample = trial.samples[phase]
-        label(draw, (x+120, 123), caption, 17, MUTED, True, "mm")
+        page.mono(x+120, 123, caption, 17, MUTED, bold=True, anchor="mm")
         view = render(renderer, trial, phase)
-        page.paste(view.crop((WIDTH//2-120, 0, WIDTH//2+120, HEIGHT)), (x, top))
+        _viewport(page, view.crop((WIDTH//2-120, 0, WIDTH//2+120, HEIGHT)), x, top)
         # Tick ruler measures displacement down from the settled lower edge.
         y0 = top + HEIGHT*(.5 + (CENTER-trial.rest)/SPAN)
-        draw.rounded_rectangle((x+186, y0-80, x+234, y0+.020*HEIGHT/SPAN+16),
-                               radius=6, fill=PAPER)
+        page.box(x+186, y0-80, x+234, y0+.020*HEIGHT/SPAN+16)
         for mm in range(-5, 21):
             y = y0 + mm*.001*HEIGHT/SPAN
             tick = 12 if mm % 5 == 0 else 6
-            draw.line((x+190, y, x+190+tick, y), fill=MUTED)
+            page.line([(x+190, y), (x+190+tick, y)], MUTED)
             if mm in (0, 10, 20):
-                label(draw, (x+209, y), str(mm), 13, MUTED)
-        label(draw, (x+190, y0-64), "mm", 14, MUTED)
+                page.mono(x+209, y, str(mm), 15)
+        page.mono(x+210, y0-64, "mm", 15, anchor="mm")
         y = y0 + sample["extension_mm"]*.001*HEIGHT/SPAN
-        draw.line((x+143, y, x+188, y), fill=PAPER, width=3)
-        draw.polygon([(x+138, y), (x+146, y+4), (x+146, y-4)], fill=PAPER)
-        label(draw, (x+120, 851), f'{sample["extension_mm"]:z.2f} mm', 20, TEAL, True, "mm")
-    label(draw, (540, 123), "ROTARY JAWS    /    DETAIL", 17, MUTED, True)
+        page.line([(x+138, y), (x+186, y)], width=2)
+        page.line([(x+146, y-4), (x+138, y), (x+146, y+4)], width=2)
+        page.mono(x+120, 851, f'{sample["extension_mm"]:z.2f} mm', 20, BLUE, bold=True, anchor="mm")
+    page.mono(540, 123, "ROTARY JAWS    /    DETAIL", 17, MUTED, bold=True)
     t = trial.samples[detail_phase]["time_s"]
-    label(draw, (1404, 123), f"t = {t:.3f} s", 17, MUTED, anchor="rm")
-    page.paste(render(renderer, trial, detail_phase, True), (540, top))
-    label(draw, (540, 851), "Arrows track the center of the free edge from its settled position.", 18, MUTED)
-    draw.line((36, 882, 1404, 882), fill="#365061")
+    page.mono(1404, 123, f"t = {t:.3f} s", 17, MUTED, anchor="rm")
+    _viewport(page, render(renderer, trial, detail_phase, True), 540, top)
+    page.text(540, 851, "Arrows track the center of the free edge from its settled position.", 18, MUTED)
+    page.line([(36, 882), (1404, 882)], RULE)
     for i, (name, value) in enumerate(stats):
-        label(draw, (36+i*352, 915), name.upper(), 16, MUTED, True)
-        label(draw, (36+i*352, 958), value, 26, INK, True)
-    return save_png(page, root, filename)
+        page.text(36+i*352, 915, name.upper(), 16, MUTED, bold=True)
+        page.mono(36+i*352, 958, value, 26, INK, bold=True)
+    return save_png(page.finish(), root, filename)
 
 
 def save_png(page, root, filename):
@@ -141,11 +149,7 @@ def proof(trial, result, root):
 
 def steering(env, results, root):
     """Show the final filtered hold and the clearance on both matched paths."""
-    page = Image.new("RGB", (1440, 1000), PAPER)
-    draw = ImageDraw.Draw(page)
-    label(draw, (36, 47), "05    Vessel clearance", 35, bold=True)
-    label(draw, (1404, 47), "dVRK   /   CLASSIC PSM     +     FLEX 2D", 19, TEAL, True, "rm")
-    draw.line((36, 93, 1404, 93), fill="#365061")
+    page = _plate(5, "Vessel clearance")
     options = mj.MjvOption()
     options.sitegroup[:] = 0
     options.geomgroup[3] = 0
@@ -153,25 +157,28 @@ def steering(env, results, root):
         for x, camera, title in ((36, "arm_overview", "CLASSIC PSM"),
                                  (732, "endoscope", "ENDOSCOPE    /    CBF HOLD")):
             renderer.update_scene(env.data, camera=camera, scene_option=options)
+            _style_keep_out(renderer.scene, env.model)
             rgb = renderer.render()
             require(rgb.std() > 5, f"Empty {camera} view")
-            label(draw, (x, 123), title, 17, MUTED, True)
-            page.paste(Image.fromarray(rgb), (x, 151))
+            page.mono(x, 123, title, 17, MUTED, bold=True)
+            _viewport(page, Image.fromarray(rgb), x, 151)
 
-    label(draw, (36, 692), "Tip clearance (mm)", 21, bold=True)
+    page.text(36, 692, "Tip clearance (mm)", 21, bold=True)
+    page.box(76, 738, 1404, 924, CARD, None, 0)
     for mm in range(-1, 6):
         y = 893 - mm*31
-        draw.line((76, y, 1404, y), fill=MUTED if mm == 0 else "#294355")
-        label(draw, (60, y), str(mm), 15, MUTED, anchor="rm")
+        page.dash(76, y, 1404, y, RULE if mm == 0 else GRID, 1.5 if mm == 0 else 1)
+        page.mono(60, y, str(mm), 15, anchor="rm")
     for i in range(0, 131, 20):
         x = 76 + i*1328/130
-        label(draw, (x, 951), f"{i/100:.1f}", 16, MUTED, anchor="mm")
-    label(draw, (1404, 978), "Time (s)", 16, MUTED, anchor="rm")
-    for key, title, color, x in (("straight", "Straight", "#ffab8e", 735),
-                                 ("cbf", "CBF", TEAL, 1090)):
+        page.dash(x, 738, x, 924)
+        page.mono(x, 951, f"{i/100:.1f}", anchor="mm")
+    page.line([(76, 738), (76, 924), (1404, 924)])
+    page.mono(1404, 978, "Time (s)", anchor="rm")
+    for key, title, color, x in (("straight", "Straight", RUST, 680), ("cbf", "CBF", BLUE, 1090)):
         record = results[key]
-        label(draw, (x, 692), f'{title} minimum    {record["min_clearance_mm"]:+.3f} mm',
-              19, color, True)
+        page.mono(x, 692, f'{title} minimum  {record["min_clearance_mm"]:+.3f} mm',
+                  19, color, bold=True)
         points = [(76 + i*1328/130, 893 - mm*31) for i, mm in enumerate(record["clearance_mm_100hz"], 1)]
-        draw.line(points, fill=color, width=4, joint="curve")
-    return save_png(page, root, "5_vessel_clearance.png")
+        page.line(points, color, 2)
+    return save_png(page.finish(), root, "5_vessel_clearance.png")

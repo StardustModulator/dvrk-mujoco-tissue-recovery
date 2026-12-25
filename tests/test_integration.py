@@ -53,6 +53,7 @@ def episode(method, scenario, fault, policy, duration=DURATION_S):
         adapter.close()
 
 
+@pytest.mark.slow
 def test_five_way_wet_slip(policy, tmp_path):
     assert mujoco.__version__ == "4.2.0"
     fault = dict(generate_scenarios(1))["wet_slip"]
@@ -97,6 +98,7 @@ def test_five_way_wet_slip(policy, tmp_path):
         summarize([("wet_slip", fault)], results[:-1])
 
 
+@pytest.mark.slow
 def test_paired_traction_channels(policy):
     case, = paired_cases(1, 0)
     modes = ("motor_only", "rgb_only", "fused_sensorless", "oracle_dv5")
@@ -152,6 +154,7 @@ def test_moving_mount_velocity_and_masked_landmarks():
 
 
 @pytest.mark.parametrize("duration,stop", [(.50, False), (1.0, True)])
+@pytest.mark.slow
 def test_visual_outage_and_latched_stop(policy, duration, stop):
     fault = FaultSpec(visual_occlusion=True, occlusion_start_s=.65, occlusion_duration_s=duration)
     result = episode(METHODS[3], "visual_occlusion", fault, policy, duration=1.9)
@@ -162,6 +165,7 @@ def test_visual_outage_and_latched_stop(policy, duration, stop):
         assert result.completed and not result.plastic_yield_violated
 
 
+@pytest.mark.slow
 def test_demo_cli(tmp_path):
     output = tmp_path / "closed-loop.mp4"
     cli = Path(sys.executable).with_name("dvrk-demo")
@@ -176,7 +180,11 @@ def test_demo_cli(tmp_path):
     assert len(counts) == 2 and all(int(failures) == 0 for _, failures in counts)
     with Image.open(tmp_path / "demo_preview.png") as preview:
         assert preview.size == (1440, 810)
-        preview.verify()
+        frame = int(re.search(r"Preview frame (\d+)", log).group(1))
+        pixels = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(output), "-vf", f"select=eq(n\\,{frame})",
+            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        assert preview.convert("RGB").tobytes() == pixels
     probe = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
         "-show_entries", "stream=codec_name,avg_frame_rate,nb_read_frames,duration,width,height,pix_fmt",
@@ -189,6 +197,7 @@ def test_demo_cli(tmp_path):
     assert int(stream["nb_read_frames"]) == frames
 
 
+@pytest.mark.slow
 def test_nominal_tracking_needs_no_retries(policy):
     result = episode(METHODS[3], "nominal", FaultSpec(), policy, duration=1.5)
     assert result.completed and not result.rase_escalated
@@ -224,6 +233,7 @@ def test_strip_fusion_responds_to_motor_jaw_and_visual_channels():
 
 @pytest.mark.parametrize("scenario", UNRECOVERABLE)
 @pytest.mark.parametrize("method", METHODS[3:])
+@pytest.mark.slow
 def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     fault = dict(generate_scenarios(1))[scenario]
     result = episode(method, scenario, fault, policy)
@@ -248,6 +258,7 @@ def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
         assert 2. < result.peak_traction_N < evaluator.FORCE_LIMIT_N
 
 
+@pytest.mark.slow
 def test_unfiltered_overload_exceeds_hold_limit(policy):
     fault = dict(generate_scenarios(1))["severe_overload_trap"]
     result = episode(METHODS[0], "severe_overload_trap", fault, policy)
@@ -259,6 +270,7 @@ def test_unfiltered_overload_exceeds_hold_limit(policy):
     ("fast", "ood_stiffness_yield", 3),
     ("hires", "ood_stiffness_yield", 3),
 ])
+@pytest.mark.slow
 def test_regulated_hold_is_not_a_stall(policy, mesh, scenario, offset):
     fault = dict(generate_scenarios(1, offset, tissue_mode=mesh))[scenario]
     env = partial(TissueEnvironment, tissue_mode=mesh)
@@ -321,6 +333,7 @@ def test_exact_compiled_vessel_side_caps_and_rim():
         env.close()
 
 
+@pytest.mark.slow
 def test_hold_is_terminal_and_resets_after_outage_overload_and_release(monkeypatch):
     fault = FaultSpec(visual_occlusion=True, occlusion_start_s=1., occlusion_duration_s=.25)
     adapter = TissueEnvironment(fault, duration_s=2.)
@@ -349,6 +362,7 @@ def test_hold_is_terminal_and_resets_after_outage_overload_and_release(monkeypat
         adapter.close()
 
 
+@pytest.mark.slow
 def test_late_slip_cancels_a_qualifying_hold():
     env = DVRKTissueEnv(fault_spec=FaultSpec(wet_slip=True, wet_slip_time_s=1., wet_slip_mu=.02))
     try:
@@ -364,6 +378,7 @@ def test_late_slip_cancels_a_qualifying_hold():
 
 
 @pytest.mark.parametrize("violation", ["yield", "no_go"])
+@pytest.mark.slow
 def test_one_physics_step_of_damage_disqualifies_the_final_hold(monkeypatch, violation):
     env = DVRKTissueEnv()
     try:

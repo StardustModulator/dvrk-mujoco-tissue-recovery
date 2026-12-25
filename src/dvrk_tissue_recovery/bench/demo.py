@@ -77,15 +77,17 @@ def _encode(pages, dest, size, fps, preview=None):
                    "-i", "pipe:0", "-an", "-c:v", "libx264", "-preset", "fast",
                    "-pix_fmt", "yuv420p", "-crf", "15", "-movflags", "+faststart", str(target)]
         with subprocess.Popen(command, stdin=subprocess.PIPE) as process:
-            for i, page in enumerate(pages):
+            for page in pages:
                 if page.size != size or page.mode != "RGB":
                     raise ValueError("Bad video frame")
-                if i == preview:
-                    page.save(target.with_suffix(".png"))
                 process.stdin.write(page.tobytes())
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command)
         if preview is not None:
+            # Extract the displayed frame after H.264 color conversion.
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-nostdin", "-i", str(target),
+                            "-vf", f"select=eq(n\\,{preview})", "-frames:v", "1",
+                            str(target.with_suffix(".png"))], check=True)
             target.with_suffix(".png").replace(dest.with_name("demo_preview.png"))
         target.replace(dest)
     return dest
@@ -151,7 +153,7 @@ def _traction(page, data, i, limit, duration, *, x=30, y=523, width=902, upper=4
     page.line([(left, top), (left, bottom), (end, bottom)])
     if limit is not None:
         page.dash(left, py(limit), end, py(limit), RUST, 1.5, 7)
-        page.mono(end+12, py(limit), f"F_max {limit:g}", 15, RUST, bold=True)
+        page.mono(end+12, py(limit), f"F_max {limit:g} N", 15, RUST, bold=True)
     for name, when in t.events:
         flag = {"Slip detected": "Slip", "Hold recovered": "Hold",
                 "Blackout": "Blackout", "Compliant unload": "Unload"}.get(name)
@@ -257,10 +259,11 @@ def render_demo(dest=DEFAULT_VIDEO):
     episodes = trials()
     for data, _ in episodes:
         _validate(data)
-    # Use the widest measured opening during autonomous recovery for the hero still.
+    # Show a loaded pinch with a binding barrier visible on the HUD.
     first = episodes[0][0]
-    preview = max((i for i, t in enumerate(first) if t.safety_tier is SafetyTier.TIER1_RECOVERY),
-                  key=lambda i: first[i].jaw_rad)
+    preview = max((i for i, t in enumerate(first) if (t.force_active or t.vessel_active)
+                   and min(t.tension_hat_N, t.traction_N) > 0.01),
+                  key=lambda i: min(first[i].tension_hat_N, first[i].traction_N))
     print(f"Preview frame {preview} at {first[preview].time_s:.3f} s", flush=True)
 
     def pages():

@@ -150,7 +150,7 @@ class _Checkpoint:
 
 
 class RewindIL:
-    """Checkpointed split-conformal Rewind-IL, inspired by arXiv:2604.16683.
+    """Conformal Rewind Baseline, inspired by Zheng et al. (arXiv:2604.16683).
 
     Use sensor-defined grasp and extension landmarks in place of image/VLM
     embeddings. Verify them before saving, physically return through the

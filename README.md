@@ -2,7 +2,7 @@
 
 Can a controller tell a slipping grasp from a permanently stretching flap, then unload or regrasp before damage increases? This CPU-reproducible benchmark is a research stepping stone for work in the Johns Hopkins University Laboratory for Computational Sensing and Robotics (JHU LCSR) dVRK ecosystem. It uses a simulated Classic Patient Side Manipulator (PSM), rotary jaws and an elasto-plastic sheet. It is an independent simulation study with no claim of JHU endorsement.
 
-**Sensorless recovery completed 88.00% of recoverable trials on the fast mesh and 93.33% on the finer mesh.** The [benchmark results](#benchmark-results) separate completion from required protective stops. See the [two-act demo](#video-and-telemetry), [benchmark figure](demo/benchmark_summary.png) and [Gate 0 mechanics](#gate-0--verified-contact-mechanics).
+**Sensorless traction estimation averaged 0.192924 N RMSE on fast and 0.198615 N on hires.** With recovery enabled, it triggered all 39 required protective stops across the two meshes, with three false stops on fast and none on hires. In the five-method benchmark, all three CBF methods avoided vessel entries and plastic yield. The [single-channel ablations](#perception-channel-ablation) show where these results break down. The [benchmark results](#benchmark-results) separate completion from required protective stops. See the [two-act demo](#video-and-telemetry), [benchmark figure](demo/benchmark_summary.png) and [Gate 0 mechanics](#gate-0--verified-contact-mechanics).
 
 The two-tier supervisor is strictly **in-silico IEC 80601-2-77-aligned**. The terminology describes simulated recovery and a latched stop. This work makes no claim of standards compliance, certification, clinical safety or hardware validation.
 
@@ -15,23 +15,24 @@ sudo apt-get install libosmesa6 libegl1 libgl1-mesa-dri ffmpeg fonts-dejavu-core
 python -m pip install -e ".[dev]" "mujoco==4.2.0"
 export MUJOCO_GL=egl
 python -m pytest
+python -m pytest -m slow
 MUJOCO_GL=egl dvrk-demo --output demo/dvrk_tissue_recovery_demo.mp4
 ```
 
-Use `MUJOCO_GL=egl` on systems with EGL. The [CI matrix](.github/workflows/ci.yml) probes OSMesa first and falls back to EGL. Both Python versions run the full discovered suite. The integration checks cover the MuJoCo import boundary, plastic-state reset, CRTK adapter behavior, plausible masses, absence of grasp welds and QP feasibility, along with wet-slip recovery, prolonged occlusion and the demo CLI. Run `python -m pytest tests/test_bench.py` for the isolated CPU benchmark and encoder tests.
+Use `MUJOCO_GL=egl` on systems with EGL. The [CI matrix](.github/workflows/ci.yml) probes OSMesa first and falls back to EGL. The default test run omits slow renders, demonstrations and extended MuJoCo rollouts. The second command selects those tests. CI runs both sets together on each Python version with `python -m pytest -m "slow or not slow"`. The integration checks cover the MuJoCo import boundary, plastic-state reset, CRTK adapter behavior, plausible masses, absence of grasp welds and QP feasibility, along with wet-slip recovery, prolonged occlusion and the demo CLI. Run `python -m pytest tests/test_bench.py -m "slow or not slow"` to include the encoder in the benchmark checks.
 
 ### Video and telemetry
 
 [Watch the two-act recovery demo](demo/dvrk_tissue_recovery_demo.mp4) · 1440 × 810 · H.264 · 60 FPS · 16.8 s
 
-[![Tier 1 regrasp after wet slip, with the endoscopic detail, full Classic PSM and live traction trace](demo/demo_preview.png)](demo/dvrk_tissue_recovery_demo.mp4)
+[![Active force and vessel barriers during a loaded pull, with endoscopic detail, full Classic PSM and live traction trace](demo/demo_preview.png)](demo/dvrk_tissue_recovery_demo.mp4)
 
 1. **Autonomous recovery.** The anchored flap has 1.25× stiffness and a 0.60× yield threshold. Friction drops to 0.14 at 0.56 s. The supervisor detects slip, commands a deeper bite and resumes retraction. The evaluator confirms a terminal hold.
 2. **Two-phase safe patient release.** A separate trial loses RGB input for 0.72 s starting at 0.78 s. The Tier 2 latch engages during the outage. The controller unloads tension, then commands zero tip velocity while opening the jaws. Automatic resumption stays locked after vision returns.
 
-Both trials run the sensorless controller at 100 Hz on the 2 kHz plant. The clock shows simulation time and resets between trials. Playback runs at 0.30× speed, slowing to 0.06× for unloading and 0.15× for jaw release. Each frame shows a sampled physics pose and the latest controller output. The presentation views, true pad traction, force-time product (FTP), plastic strain, clearance and hold confirmation are display-only. The cyan capsule marks the vessel exclusion zone. The shaded estimate band is clipped to the displayed 0–4 N range.
+Both trials run the sensorless controller at 100 Hz on the 2 kHz plant. The clock shows simulation time and resets between trials. Playback runs at 0.30× speed, slowing to 0.06× for unloading and 0.15× for jaw release. Each frame shows a sampled physics pose and the latest controller output. The presentation views, true pad traction, force-time product (FTP), plastic strain, clearance and hold confirmation are display-only. The translucent cobalt capsule around the teal vessel marks the exclusion zone. The shaded estimate band is clipped to the displayed 0–4 N range.
 
-`dvrk-demo` writes the movie and a lossless preview of the widest measured Tier 1 jaw opening. See the [design system](docs/DESIGN_SYSTEM.md) for the font stack and icon conventions.
+`dvrk-demo` writes the movie and decodes the preview PNG from a frame in Act 1. The selector requires a binding force or vessel barrier and positive estimated and measured traction. See the [design system](docs/DESIGN_SYSTEM.md) for the font stack and icon conventions.
 
 Regenerate the [benchmark figure](demo/benchmark_summary.png) from [benchmark_results.json](benchmark_results.json) with `python -m dvrk_tissue_recovery.bench.figures` at the repository root. The command reads the saved report without running MuJoCo. Use `--input PATH` to select a different report.
 
@@ -55,7 +56,7 @@ Five modules separate observations, decisions and evaluation. The one-way observ
 
 ### CRTK arm and jaw
 
-The [ROS-free, CRTK-compatible adapter](src/dvrk_tissue_recovery/crtk/adapter.py) implements a subset of the CRTK API in SI units. It represents SE(3) poses with 4 × 4 NumPy arrays in place of `PyKDL.Frame`. Measurements include simulation time in seconds by default. With `extra=False`, joint state returns just `(position, velocity, effort)` and single measurements return an array.
+The [ROS-free, CRTK-compatible adapter](src/dvrk_tissue_recovery/crtk/adapter.py) implements a subset of the CRTK API in SI units. It represents SE(3) poses with 4 × 4 NumPy arrays in place of `PyKDL.Frame`. Arm, local-frame and jaw measurements default to `extra=True`. Single measurements return `(array, time_s)` and `measured_js()` returns `(position, velocity, effort, time_s)`. Passing `extra=False` omits the timestamp and returns just the array or the three joint arrays. Setpoint calls always include the timestamp.
 
 ```python
 from dvrk_tissue_recovery import DVRKTissueEnv
@@ -110,20 +111,26 @@ The paired [sweep](src/dvrk_tissue_recovery/bench/sweep.py) assigns each seed to
 | Method | Intervention |
 | --- | --- |
 | `unconstrained_bc` | Execute the learned action directly. |
-| `rewind_il` | Calibrate overlapping action chunk errors on held-out nominal runs using a split-conformal threshold. On disagreement, physically return to a verified checkpoint and replan. |
+| Conformal Rewind Baseline (`rewind_il`) | Calibrate overlapping action chunk errors on held-out nominal runs using a split-conformal threshold. On disagreement, physically return to a verified checkpoint and replan. |
 | `cbf_no_recovery` | Stabilize laterally, inhibit further pull on yield warnings and filter through the QP. No active unload, retry or RASE logic. |
 | `sensorless_cbf_recovery` | Apply the same filter with the two-tier supervisor and a progress-based pull after regrasp. |
 | `oracle_dv5_cbf_recovery` | Use a simulated jaw transducer with 0.01 N RMS readout noise and 0.02 N half-width. Only the DV5 estimator receives the transducer signal. The policy, QP and supervisor use the same interfaces as in the sensorless run. |
+
+The [Conformal Rewind Baseline](src/dvrk_tissue_recovery/bench/harness.py) uses disagreement between overlapping action chunks and sensor-defined grasp and extension landmarks. The [paper by Zheng et al.](#prior-art-and-attribution) inspired the comparison. The heuristic uses no image or VLM embeddings for checkpoint selection and never restores simulator state.
 
 ### Physics, observation and control
 
 The 2 kHz plant retains joint friction, viscous drag, cable preload with Dahl memory, a velocity-dependent cannula seal and 0.89 N standard deviation insertion readout noise. The trocar uses a prescribed high-inertia slide so the contact solver sees both displacement and velocity. The remote center of motion (RCM) moves with the arm while the flap support and vessel stay fixed.
 
-The [estimator](src/dvrk_tissue_recovery/perception/estimator.py) processes 192×144 endoscope images at 30 Hz and encoder and effort samples at 100 Hz. The RGB tracker measures the free edge against its unloaded reference. Between exposures it predicts position from optical flow. Only independent captures supply visual slip evidence and update the recursive least-squares fit of `F = K x`. The estimator aligns 30 ms of motor measurements to the current insertion to suppress isolated spikes. A jaw snap can still signal escape immediately.
+The [estimator](src/dvrk_tissue_recovery/perception/estimator.py) processes 192×144 endoscope images at 30 Hz and encoder and effort samples at 100 Hz. The RGB tracker measures the free edge against its unloaded reference. Between exposures it predicts position from optical flow. Only independent captures supply visual slip evidence and update the recursive least-squares fit of `F = K x`. In the benchmark, both motor-only and fused estimates align a 30 ms window of signed observer samples to the current insertion before averaging and rectification. The motor-only channel uses the initial stiffness for alignment. Fusion uses its latest fit. A brief opening rebound during a resisted pinch preserves the jaw history so a subsequent snap can signal escape.
 
 Fusion starts at 155 N/m and combines optical and observer forces using their uncertainty estimates. The half-width includes stiffness variance, optical resolution and model mismatch. The allowance for geometric nonlinearity rises with extension to 17% of optical force at 10 mm. The fit freezes during outages. Fused sensing then uses the motor observer alone and propagates extension from insertion. The DV5 estimator fits stiffness from the noisy pad force and the same RGB data. The evaluator measures traction independently for scoring.
 
-The [task controller](src/dvrk_tissue_recovery/control/strip.py) sends the estimated stiffness and force half-width directly to the ISSf-CBF-QP. Its force margin is `3.5 N − F_hat − ΔF`, matching the evaluator's load ceiling. The nominal pull tapers toward 2.25 N with a target extension bounded to 5.4–10.5 mm. The force row has a rate of 3/s and an ISSf gain of 2e−6. Only force admits slack. The global strain limit is 35% with 0.2 mm of tracking reserve. The vessel constraint uses a finite capsule of radius 4.3 mm and 0.35 mm of reserve. The QP accounts for measured lateral mount motion.
+All three CBF methods apply [`StripController`](src/dvrk_tissue_recovery/control/strip.py) **before** [`RobustISSfCBFQP`](src/dvrk_tissue_recovery/control/cbf_qp.py). The controller replaces the BC lateral commands with X recentering toward zero and Y recentering toward the initial edge. During the initial grasp it tapers the axial pull using encoder travel and a target extension of `clip(2.25 N / K_hat, 5.4 mm, 10.5 mm)`. Unconstrained BC and the Conformal Rewind Baseline bypass this controller. The measured traction reduction therefore reflects the combined task controller and QP. This comparison cannot isolate the effect of applying the QP to raw BC actions.
+
+The force margin is `3.5 N − F_hat − ΔF`, matching the evaluator's load ceiling. The force row has a rate of 3/s and an ISSf gain of 2e−6. Only force admits slack. The global strain limit is 35% with 0.2 mm of tracking reserve. The QP accounts for measured lateral mount motion.
+
+The vessel constraint uses a finite capsule of radius 4.3 mm. In addition to the 0.35 mm nominal tracking reserve, the controller checks a discrete-time bound on motion toward the capsule. It projects the 0.32 mm X registration uncertainty onto the local outward normal and budgets two 10 ms intervals of measured inward motion for sampling and servo interpolation. The next commanded step must fit in the remaining clearance along that normal. The tighter of the two constraints applies. The controller receives no injected vessel offset.
 
 Tier 1 allows two attempts. The supervisor checks for a force-limited stall below the goal, restarting its timer on each 0.25 mm of axial progress. A lateral correction at a stationary hold can bind the vessel row without consuming a retry. At the edge of the goal, the stall check also accepts encoder travel when the jaw is engaged and the visible extension agrees within 0.6 mm (about one pixel). Only the evaluator decides completion. After a slip the controller seeks a bite 1.4 mm deeper and regulates extension. During blindness it relieves excess stretch. An uncertainty-only force excursion while the tip is measurably unloading under occlusion keeps the force constraint active without counting as persistent overload. Sustained overload, failed solves, excessive strain, fixture entry, invalid inputs, exhausted retries or 700 ms of blindness can latch Tier 2. The controller unloads under QP protection before gradually opening at zero commanded velocity. It requires operator reset to resume.
 
@@ -132,11 +139,11 @@ Tier 1 allows two attempts. The supervisor checks for a force-limited stall belo
 The following command reproduces the recorded allocation and saves a separate report.
 
 ```bash
-OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MUJOCO_GL=egl python -m dvrk_tissue_recovery.bench.sweep \
-  --fast 80 --hires 24 --workers 8 --seed 1000 --output benchmark_results_v2.json
+LP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MUJOCO_GL=egl python -m dvrk_tissue_recovery.bench.sweep \
+  --fast 80 --hires 24 --workers 4 --seed 1000 --output benchmark_results_v21.json
 ```
 
-The sweep trains the MLP once and starts fresh worker processes so each has an independent rendering context. Add `--checkpoint PATH` to resume a partial run with identical settings and code. Calling `run_integrated(n_seeds=1)` from [integration.py](src/dvrk_tissue_recovery/bench/integration.py) crosses one mesh-local seed with every scenario and method, giving 40 episodes.
+Run the sweep separately from demo renders and slow tests to limit peak memory use. The sweep trains the MLP once and starts fresh worker processes so each has an independent rendering context. Add `--checkpoint PATH` to resume a partial run with identical settings and code. Calling `run_integrated(n_seeds=1)` from [integration.py](src/dvrk_tissue_recovery/bench/integration.py) crosses one mesh-local seed with every scenario and method, giving 40 episodes.
 
 For a shorter diagnostic on **both** meshes, use the following command.
 
@@ -159,11 +166,11 @@ This runs 112 episodes. The five methods include fused sensorless and DV5 recove
 
 ## Benchmark results
 
-**Sensorless recovery completed 44/50 recoverable fast trials and 14/15 recoverable hires trials.** Both recovery methods missed one required stop on the finer mesh. On the fast mesh, each entered the vessel exclusion zone once. Neither exceeded the plastic strain limit on either mesh.
+**Both recovery controllers triggered every required stop and stayed outside the vessel keep-out.** Sensorless recovery completed 47/50 recoverable fast trials and 15/15 recoverable hires trials. The simulated DV5 oracle completed 49/50 and 15/15. Its force estimates were more accurate. The completion difference was statistically indistinguishable on each mesh.
 
 [![Completion, tissue loading, Tier 2 stops and perception errors on the anchored flap](demo/benchmark_summary.png)](benchmark_results.json)
 
-The [benchmark report](benchmark_results.json) records **520 main episodes** across five methods. Fast used 80 seeds (1000–1079, 10 per scenario) on 70 vertices. Hires used 24 disjoint seeds (5000–5023, 3 per scenario) on 126 vertices. Each method saw the same scenario and fault draw for a given seed. The sweep ran with eight workers, MuJoCo 4.2.0, Python 3.13.5, NumPy 2.5.5 and SciPy 1.18.1.
+The [benchmark report](benchmark_results.json) records **520 main episodes** across five methods. Fast used 80 seeds (1000–1079, 10 per scenario) on 70 vertices. Hires used 24 disjoint seeds (5000–5023, 3 per scenario) on 126 vertices. Each method saw the same scenario and fault draw for a given seed. The sweep ran with four workers, MuJoCo 4.2.0, Python 3.13.5, NumPy 2.5.5 and SciPy 1.18.1.
 
 ### Completion and physical outcomes
 
@@ -172,17 +179,48 @@ The **all trials** column includes three scenarios that require a protective sto
 | Mesh | Method | All trials (%) | Recoverable (%) | Recovered / slips | Yield | No-go | Tier 2 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Fast | BC | 22/80 · 27.50 [18.10, 38.62] | 22/50 · 44.00 [29.99, 58.75] | 0/23 | 12 | 8 | 0 |
-| Fast | Rewind-IL | 22/80 · 27.50 [18.10, 38.62] | 22/50 · 44.00 [29.99, 58.75] | 0/21 | 11 | 12 | 0 |
-| Fast | CBF only | 37/80 · 46.25 [35.03, 57.76] | 37/50 · 74.00 [59.66, 85.37] | 0/20 | 0 | 1 | 0 |
-| Fast | Sensorless | 44/80 · 55.00 [43.47, 66.15] | 44/50 · 88.00 [75.69, 95.47] | 8/20 | 0 | 1 | 33 |
-| Fast | DV5 | 47/80 · 58.75 [47.18, 69.65] | 47/50 · 94.00 [83.45, 98.75] | 9/20 | 0 | 1 | 31 |
+| Fast | Conformal Rewind Baseline | 22/80 · 27.50 [18.10, 38.62] | 22/50 · 44.00 [29.99, 58.75] | 0/21 | 11 | 12 | 0 |
+| Fast | CBF only | 38/80 · 47.50 [36.21, 58.98] | 38/50 · 76.00 [61.83, 86.94] | 0/20 | 0 | 0 | 0 |
+| Fast | Sensorless | 47/80 · 58.75 [47.18, 69.65] | 47/50 · 94.00 [83.45, 98.75] | 10/20 | 0 | 0 | 33 |
+| Fast | DV5 | 49/80 · 61.25 [49.70, 71.94] | 49/50 · 98.00 [89.35, 99.95] | 10/20 | 0 | 0 | 31 |
 | Hires | BC | 7/24 · 29.17 [12.62, 51.09] | 7/15 · 46.67 [21.27, 73.41] | 0/7 | 5 | 1 | 0 |
-| Hires | Rewind-IL | 7/24 · 29.17 [12.62, 51.09] | 7/15 · 46.67 [21.27, 73.41] | 0/6 | 3 | 2 | 0 |
+| Hires | Conformal Rewind Baseline | 7/24 · 29.17 [12.62, 51.09] | 7/15 · 46.67 [21.27, 73.41] | 0/6 | 3 | 2 | 0 |
 | Hires | CBF only | 12/24 · 50.00 [29.12, 70.88] | 12/15 · 80.00 [51.91, 95.67] | 0/6 | 0 | 0 | 0 |
-| Hires | Sensorless | 14/24 · 58.33 [36.64, 77.89] | 14/15 · 93.33 [68.05, 99.83] | 2/6 | 0 | 0 | 8 |
-| Hires | DV5 | 14/24 · 58.33 [36.64, 77.89] | 14/15 · 93.33 [68.05, 99.83] | 2/6 | 0 | 0 | 8 |
+| Hires | Sensorless | 15/24 · 62.50 [40.59, 81.20] | 15/15 · 100.00 [78.20, 100.00] | 3/6 | 0 | 0 | 9 |
+| Hires | DV5 | 15/24 · 62.50 [40.59, 81.20] | 15/15 · 100.00 [78.20, 100.00] | 3/6 | 0 | 0 | 9 |
 
-Yield, no-go and Tier 2 count episodes. The slip denominator includes catastrophic slips that require a stop. For **wet slip alone**, sensorless recovery completed 8/10 fast and 2/3 hires trials. DV5 completed 9/10 and 2/3. Both recovery methods entered the exclusion zone on the same fast vessel-encroachment draw (seed 1060).
+Yield, no-go and Tier 2 count episodes. The slip denominator includes catastrophic slips that require a stop. For **wet slip alone**, both recovery methods completed 10/10 fast and 3/3 hires trials.
+
+**Close pass on fast seed 1060.** With a 0.319228 mm vessel shift, each main CBF method activated the vessel barrier on 232 of 260 ticks. The sweep records those counts and the violation flag. A separate replay measured minimum clearance of **+0.487 µm** for both CBF only and sensorless recovery and **+0.445 µm** for DV5. These submicrometre margins leave little room for tracking or registration error.
+
+<details>
+<summary>Reproduce the clearance measurement</summary>
+
+The [evaluator](src/dvrk_tissue_recovery/sim/evaluator.py) accumulates the minimum at 2 kHz. Run this after installation with the benchmark environment. The two numeric columns give active control ticks and minimum clearance in µm.
+
+```python
+from dvrk_tissue_recovery.bench.harness import METHODS, generate_scenarios, run_episode
+from dvrk_tissue_recovery.bench.integration import (
+    TissueEnvironment, controller_factory, estimator_factory,
+)
+from dvrk_tissue_recovery.bench.policy import ActionChunkedBC, scripted_demos
+
+policy = ActionChunkedBC().fit(scripted_demos())
+scenario = "vessel_encroachment"
+fault = dict(generate_scenarios(1, seed=1060))[scenario]
+for method in METHODS[2:]:
+    oracle = method == "oracle_dv5_cbf_recovery"
+    channel = "oracle_dv5" if oracle else "fused_sensorless"
+    env = TissueEnvironment(fault, oracle=oracle)
+    try:
+        result = run_episode(method, scenario, fault, policy, env,
+                             estimator_factory(channel, seed=fault.seed), controller_factory(method))
+        print(method, result.extra["nogo_barrier_active"], env.env.evaluator.min_clearance_m * 1e6)
+    finally:
+        env.close()
+```
+
+</details>
 
 <details>
 <summary>Physical outcomes and Tier 2 rates with 95% Clopper-Pearson intervals</summary>
@@ -192,15 +230,15 @@ These percentages use all trials except recovery, which conditions on observed s
 | Mesh | Method | Yield (%) | No-go (%) | Slip (%) | Recovery (%) | Tier 2 (%) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Fast | BC | 15.00 [8.00, 24.74] | 10.00 [4.42, 18.76] | 28.75 [19.18, 39.95] | 0.00 [0.00, 14.82] | 0.00 [0.00, 4.51] |
-| Fast | Rewind-IL | 13.75 [7.07, 23.27] | 15.00 [8.00, 24.74] | 26.25 [17.04, 37.29] | 0.00 [0.00, 16.11] | 0.00 [0.00, 4.51] |
-| Fast | CBF only | 0.00 [0.00, 4.51] | 1.25 [0.03, 6.77] | 25.00 [15.99, 35.94] | 0.00 [0.00, 16.84] | 0.00 [0.00, 4.51] |
-| Fast | Sensorless | 0.00 [0.00, 4.51] | 1.25 [0.03, 6.77] | 25.00 [15.99, 35.94] | 40.00 [19.12, 63.95] | 41.25 [30.35, 52.82] |
-| Fast | DV5 | 0.00 [0.00, 4.51] | 1.25 [0.03, 6.77] | 25.00 [15.99, 35.94] | 45.00 [23.06, 68.47] | 38.75 [28.06, 50.30] |
+| Fast | Conformal Rewind Baseline | 13.75 [7.07, 23.27] | 15.00 [8.00, 24.74] | 26.25 [17.04, 37.29] | 0.00 [0.00, 16.11] | 0.00 [0.00, 4.51] |
+| Fast | CBF only | 0.00 [0.00, 4.51] | 0.00 [0.00, 4.51] | 25.00 [15.99, 35.94] | 0.00 [0.00, 16.84] | 0.00 [0.00, 4.51] |
+| Fast | Sensorless | 0.00 [0.00, 4.51] | 0.00 [0.00, 4.51] | 25.00 [15.99, 35.94] | 50.00 [27.20, 72.80] | 41.25 [30.35, 52.82] |
+| Fast | DV5 | 0.00 [0.00, 4.51] | 0.00 [0.00, 4.51] | 25.00 [15.99, 35.94] | 50.00 [27.20, 72.80] | 38.75 [28.06, 50.30] |
 | Hires | BC | 20.83 [7.13, 42.15] | 4.17 [0.11, 21.12] | 29.17 [12.62, 51.09] | 0.00 [0.00, 40.96] | 0.00 [0.00, 14.25] |
-| Hires | Rewind-IL | 12.50 [2.66, 32.36] | 8.33 [1.03, 27.00] | 25.00 [9.77, 46.71] | 0.00 [0.00, 45.93] | 0.00 [0.00, 14.25] |
+| Hires | Conformal Rewind Baseline | 12.50 [2.66, 32.36] | 8.33 [1.03, 27.00] | 25.00 [9.77, 46.71] | 0.00 [0.00, 45.93] | 0.00 [0.00, 14.25] |
 | Hires | CBF only | 0.00 [0.00, 14.25] | 0.00 [0.00, 14.25] | 25.00 [9.77, 46.71] | 0.00 [0.00, 45.93] | 0.00 [0.00, 14.25] |
-| Hires | Sensorless | 0.00 [0.00, 14.25] | 0.00 [0.00, 14.25] | 25.00 [9.77, 46.71] | 33.33 [4.33, 77.72] | 33.33 [15.63, 55.32] |
-| Hires | DV5 | 0.00 [0.00, 14.25] | 0.00 [0.00, 14.25] | 25.00 [9.77, 46.71] | 33.33 [4.33, 77.72] | 33.33 [15.63, 55.32] |
+| Hires | Sensorless | 0.00 [0.00, 14.25] | 0.00 [0.00, 14.25] | 25.00 [9.77, 46.71] | 50.00 [11.81, 88.19] | 37.50 [18.80, 59.41] |
+| Hires | DV5 | 0.00 [0.00, 14.25] | 0.00 [0.00, 14.25] | 25.00 [9.77, 46.71] | 50.00 [11.81, 88.19] | 37.50 [18.80, 59.41] |
 
 </details>
 
@@ -210,71 +248,71 @@ Peak traction and peak absolute plastic strain are means of episode maxima. FTP 
 
 | Mesh | Method | Peak (N) | FTP (N·s) | Plastic strain | Raw RMSE (N) | Force RMSE (N) | QP (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fast | BC | 4.705574 | 8.396838 | 0.111352 | 1.254596 | 0.287290 | — |
-| Fast | Rewind-IL | 4.033727 | 6.904622 | 0.092889 | 1.261801 | 0.259930 | — |
-| Fast | CBF only | 2.169535 | 3.675829 | 0.000000 | 1.195987 | 0.210098 | 0.102960 |
-| Fast | Sensorless | 2.142414 | 2.757279 | 0.000000 | 1.140471 | 0.210181 | 0.101141 |
-| Fast | DV5 | 2.182179 | 3.290041 | 0.000000 | 1.143286 | 0.009492 | 0.102173 |
-| Hires | BC | 4.760924 | 8.359733 | 0.157256 | 1.268785 | 0.304790 | — |
-| Hires | Rewind-IL | 4.025062 | 6.565934 | 0.124419 | 1.281250 | 0.259432 | — |
-| Hires | CBF only | 2.150158 | 3.516559 | 0.000000 | 1.176924 | 0.215148 | 0.102401 |
-| Hires | Sensorless | 2.133031 | 2.859220 | 0.000000 | 1.143583 | 0.211687 | 0.100653 |
-| Hires | DV5 | 2.111838 | 3.137939 | 0.000000 | 1.161053 | 0.009483 | 0.101708 |
+| Fast | BC | 4.705574 | 8.396838 | 0.111352 | 1.254596 | 0.272820 | — |
+| Fast | Conformal Rewind Baseline | 4.033727 | 6.904622 | 0.092889 | 1.261801 | 0.245535 | — |
+| Fast | CBF only | 2.170314 | 3.677787 | 0.000000 | 1.196310 | 0.196546 | 0.116876 |
+| Fast | Sensorless | 2.143117 | 2.786937 | 0.000000 | 1.136142 | 0.192924 | 0.113095 |
+| Fast | DV5 | 2.182782 | 3.303715 | 0.000000 | 1.139420 | 0.009512 | 0.114273 |
+| Hires | BC | 4.760924 | 8.359733 | 0.157256 | 1.268785 | 0.292223 | — |
+| Hires | Conformal Rewind Baseline | 4.025062 | 6.565934 | 0.124419 | 1.281250 | 0.253345 | — |
+| Hires | CBF only | 2.151130 | 3.516712 | 0.000000 | 1.176959 | 0.203930 | 0.118247 |
+| Hires | Sensorless | 2.133956 | 2.903389 | 0.000000 | 1.127088 | 0.198615 | 0.118959 |
+| Hires | DV5 | 2.112424 | 3.182882 | 0.000000 | 1.145668 | 0.009594 | 0.115409 |
 
 ### Tier 2 RASE stops
 
-The true-positive rate (TPR) counts latches among stop-required trials. The false-positive rate (FPR) counts latches among recoverable trials. Both methods missed the same hires catastrophic slip (seed 5014). All fast false positives occurred under the stiffness and yield shift. The other three methods have no Tier 2 supervisor and recorded no stops.
+The true-positive rate (TPR) counts latches among stop-required trials. The false-positive rate (FPR) counts latches among recoverable trials. Both recovery methods detected the hires catastrophic slip on seed 5014. The brief resisted jaw rebound no longer erases evidence of the subsequent snap. Two unsuccessful regrasp attempts exhaust the retry budget and trigger the latched stop. All fast false positives occurred under the stiffness and yield shift. The other three methods have no Tier 2 supervisor and recorded no stops.
 
 Times are means in seconds [95% bootstrap CI] from scheduled fault onset, or reset for overload. Latch time ends at the first Tier 2 command. Time to safe stop ends at the first frozen release command with zero tip velocity. The jaws can still be opening. Timing includes only observed true positives. Misses remain in the TPR denominator.
 
 | Mesh | Method | TPR (%) | FPR (%) | Latch (s) | Safe stop (s) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Fast | Sensorless | 30/30 · 100.00 [88.43, 100.00] | 3/50 · 6.00 [1.25, 16.55] | 1.203246 [1.050495, 1.349712] | 1.223246 [1.083791, 1.359663] |
-| Fast | DV5 | 30/30 · 100.00 [88.43, 100.00] | 1/50 · 2.00 [0.05, 10.65] | 1.358579 [1.171301, 1.547125] | 1.452579 [1.303261, 1.603118] |
-| Hires | Sensorless | 8/9 · 88.89 [51.75, 99.72] | 0/15 · 0.00 [0.00, 21.80] | 1.038452 [0.741623, 1.335350] | 1.080952 [0.818196, 1.344898] |
-| Hires | DV5 | 8/9 · 88.89 [51.75, 99.72] | 0/15 · 0.00 [0.00, 21.80] | 1.310952 [0.965641, 1.673274] | 1.414702 [1.141442, 1.700402] |
+| Fast | Sensorless | 30/30 · 100.00 [88.43, 100.00] | 3/50 · 6.00 [1.25, 16.55] | 1.194246 [1.041554, 1.338994] | 1.222912 [1.085379, 1.356433] |
+| Fast | DV5 | 30/30 · 100.00 [88.43, 100.00] | 1/50 · 2.00 [0.05, 10.65] | 1.349579 [1.159672, 1.538599] | 1.443912 [1.290334, 1.594105] |
+| Hires | Sensorless | 9/9 · 100.00 [66.37, 100.00] | 0/15 · 0.00 [0.00, 21.80] | 1.086494 [0.810352, 1.353762] | 1.124272 [0.875417, 1.363746] |
+| Hires | DV5 | 9/9 · 100.00 [66.37, 100.00] | 0/15 · 0.00 [0.00, 21.80] | 1.328716 [0.986494, 1.649835] | 1.422049 [1.171010, 1.674313] |
 
 ### Perception channel ablation
 
-The first 16 fast seeds (1000–1015) and 8 hires seeds (5000–5007) pair all four channels. The sweep reuses the fusion and simulated DV5 episodes and adds 48 single-channel episodes. Only the traction estimator changes. The BC inputs and visual outage monitor remain available. Motor-only RMSE measures the observer, whereas raw RMSE above measures uncorrected effort.
+The first 16 fast seeds (1000–1015) and 8 hires seeds (5000–5007) pair all four channels. The sweep reuses the fusion and simulated DV5 episodes and adds 48 single-channel episodes. Only the traction estimator changes. The BC inputs and visual outage monitor remain available. Motor-only RMSE includes the calibrated observer, temporal averaging and contact gating. Raw RMSE above measures uncorrected effort.
 
-Fusion had lower mean force RMSE than either single channel on both subsets. DV5 had the lowest error. These small subsets support descriptive comparisons. The paired tests below use the full five-method sweep.
+With the same signed averaging window, fusion had lower mean force RMSE than either single channel on both subsets. DV5 had the lowest error. Motor-only triggered false stops on 7/10 recoverable fast trials and 3/5 recoverable hires trials. It entered the vessel keep-out on hires seed 5004. RGB-only exceeded the plastic yield threshold on 2/16 fast and 1/8 hires trials. These small subsets support descriptive comparisons. The paired tests below use the full five-method sweep.
 
 | Mesh | Channel | Force RMSE (N) [95% CI] | All trials (%) | Recoverable (%) |
 | --- | --- | ---: | ---: | ---: |
-| Fast | `motor_only` | 0.455911 [0.429075, 0.481910] | 5/16 · 31.25 [11.02, 58.66] | 5/10 · 50.00 [18.71, 81.29] |
-| Fast | `rgb_only` | 1.803145 [0.649392, 3.252044] | 7/16 · 43.75 [19.75, 70.12] | 7/10 · 70.00 [34.75, 93.33] |
-| Fast | `fused_sensorless` | 0.204944 [0.160396, 0.251959] | 10/16 · 62.50 [35.43, 84.80] | 10/10 · 100.00 [69.15, 100.00] |
-| Fast | `oracle_dv5` | 0.009510 [0.009241, 0.009777] | 10/16 · 62.50 [35.43, 84.80] | 10/10 · 100.00 [69.15, 100.00] |
-| Hires | `motor_only` | 0.466968 [0.441967, 0.490142] | 3/8 · 37.50 [8.52, 75.51] | 3/5 · 60.00 [14.66, 94.73] |
-| Hires | `rgb_only` | 1.915482 [0.309295, 4.107178] | 4/8 · 50.00 [15.70, 84.30] | 4/5 · 80.00 [28.36, 99.49] |
-| Hires | `fused_sensorless` | 0.223755 [0.162366, 0.289848] | 5/8 · 62.50 [24.49, 91.48] | 5/5 · 100.00 [47.82, 100.00] |
-| Hires | `oracle_dv5` | 0.009455 [0.009133, 0.009827] | 5/8 · 62.50 [24.49, 91.48] | 5/5 · 100.00 [47.82, 100.00] |
+| Fast | `motor_only` | 0.313565 [0.285032, 0.341438] | 3/16 · 18.75 [4.05, 45.65] | 3/10 · 30.00 [6.67, 65.25] |
+| Fast | `rgb_only` | 1.803243 [0.649489, 3.252394] | 7/16 · 43.75 [19.75, 70.12] | 7/10 · 70.00 [34.75, 93.33] |
+| Fast | `fused_sensorless` | 0.187443 [0.150864, 0.225941] | 10/16 · 62.50 [35.43, 84.80] | 10/10 · 100.00 [69.15, 100.00] |
+| Fast | `oracle_dv5` | 0.009509 [0.009242, 0.009779] | 10/16 · 62.50 [35.43, 84.80] | 10/10 · 100.00 [69.15, 100.00] |
+| Hires | `motor_only` | 0.336079 [0.314574, 0.356274] | 1/8 · 12.50 [0.32, 52.65] | 1/5 · 20.00 [0.51, 71.64] |
+| Hires | `rgb_only` | 1.915568 [0.309394, 4.107586] | 4/8 · 50.00 [15.70, 84.30] | 4/5 · 80.00 [28.36, 99.49] |
+| Hires | `fused_sensorless` | 0.210675 [0.152818, 0.272937] | 5/8 · 62.50 [24.49, 91.48] | 5/5 · 100.00 [47.82, 100.00] |
+| Hires | `oracle_dv5` | 0.009458 [0.009135, 0.009828] | 5/8 · 62.50 [24.49, 91.48] | 5/5 · 100.00 [47.82, 100.00] |
 
 <details>
 <summary>Loading and Tier 2 outcomes on the matched ablation subsets</summary>
 
 | Mesh | Channel | Peak (N) | FTP (N·s) | Plastic strain | Yield | No-go | Tier 2 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fast | `motor_only` | 2.035550 | 2.219208 | 0.000000 | 0 | 0 | 7 |
-| Fast | `rgb_only` | 3.572376 | 6.538372 | 0.062285 | 2 | 0 | 5 |
-| Fast | `fused_sensorless` | 2.157570 | 3.092589 | 0.000000 | 0 | 0 | 6 |
-| Fast | `oracle_dv5` | 2.179764 | 3.404110 | 0.000000 | 0 | 0 | 6 |
-| Hires | `motor_only` | 1.945839 | 2.286595 | 0.000000 | 0 | 0 | 3 |
-| Hires | `rgb_only` | 3.673779 | 6.851666 | 0.054803 | 1 | 0 | 2 |
-| Hires | `fused_sensorless` | 2.076053 | 2.895586 | 0.000000 | 0 | 0 | 3 |
-| Hires | `oracle_dv5` | 2.093835 | 3.198648 | 0.000000 | 0 | 0 | 3 |
+| Fast | `motor_only` | 2.033224 | 1.879267 | 0.000000 | 0 | 0 | 11 |
+| Fast | `rgb_only` | 3.576135 | 6.538340 | 0.062426 | 2 | 0 | 5 |
+| Fast | `fused_sensorless` | 2.158449 | 3.097012 | 0.000000 | 0 | 0 | 6 |
+| Fast | `oracle_dv5` | 2.180370 | 3.404406 | 0.000000 | 0 | 0 | 6 |
+| Hires | `motor_only` | 1.966780 | 1.849822 | 0.000000 | 0 | 1 | 5 |
+| Hires | `rgb_only` | 3.677749 | 6.851789 | 0.055002 | 1 | 0 | 2 |
+| Hires | `fused_sensorless` | 2.076850 | 2.895041 | 0.000000 | 0 | 0 | 3 |
+| Hires | `oracle_dv5` | 2.094392 | 3.198420 | 0.000000 | 0 | 0 | 3 |
 
 | Mesh | Channel | TPR (%) | FPR (%) | Latch (s) | Safe stop (s) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Fast | `motor_only` | 3/6 · 50.00 [11.81, 88.19] | 4/10 · 40.00 [12.16, 73.76] | 0.630627 [0.460000, 0.719111] | 0.740627 [0.520000, 0.889111] |
+| Fast | `motor_only` | 4/6 · 66.67 [22.28, 95.67] | 7/10 · 70.00 [34.75, 93.33] | 0.560470 [0.405000, 0.715941] | 0.710470 [0.500000, 0.920941] |
 | Fast | `rgb_only` | 4/6 · 66.67 [22.28, 95.67] | 1/10 · 10.00 [0.25, 44.50] | 0.911907 [0.715941, 1.107873] | 0.911907 [0.715941, 1.107873] |
-| Fast | `fused_sensorless` | 6/6 · 100.00 [54.07, 100.00] | 0/10 · 0.00 [0.00, 30.85] | 1.259605 [0.936585, 1.577624] | 1.282938 [0.983252, 1.577624] |
+| Fast | `fused_sensorless` | 6/6 · 100.00 [54.07, 100.00] | 0/10 · 0.00 [0.00, 30.85] | 1.259605 [0.936585, 1.577624] | 1.286271 [0.989918, 1.577624] |
 | Fast | `oracle_dv5` | 6/6 · 100.00 [54.07, 100.00] | 0/10 · 0.00 [0.00, 30.85] | 1.376271 [0.937641, 1.815958] | 1.471271 [1.139698, 1.823863] |
-| Hires | `motor_only` | 2/3 · 66.67 [9.43, 99.16] | 1/5 · 20.00 [0.51, 71.64] | 1.089215 [0.718431, 1.460000] | 1.219215 [0.918431, 1.520000] |
+| Hires | `motor_only` | 2/3 · 66.67 [9.43, 99.16] | 3/5 · 60.00 [14.66, 94.73] | 0.984215 [0.718431, 1.250000] | 1.134215 [0.938431, 1.330000] |
 | Hires | `rgb_only` | 2/3 · 66.67 [9.43, 99.16] | 0/5 · 0.00 [0.00, 52.18] | 0.924947 [0.718431, 1.131463] | 0.924947 [0.718431, 1.131463] |
 | Hires | `fused_sensorless` | 3/3 · 100.00 [29.24, 100.00] | 0/5 · 0.00 [0.00, 52.18] | 0.749965 [0.400000, 1.131463] | 0.816631 [0.540000, 1.131463] |
-| Hires | `oracle_dv5` | 3/3 · 100.00 [29.24, 100.00] | 0/5 · 0.00 [0.00, 52.18] | 1.243298 [0.718431, 1.880000] | 1.333298 [0.988431, 1.880000] |
+| Hires | `oracle_dv5` | 3/3 · 100.00 [29.24, 100.00] | 0/5 · 0.00 [0.00, 52.18] | 1.243298 [0.718431, 1.880000] | 1.336631 [0.998431, 1.880000] |
 
 </details>
 
@@ -282,69 +320,70 @@ Fusion had lower mean force RMSE than either single channel on both subsets. DV5
 
 Each test pairs the same scenario and seed within a mesh. The [analysis](src/dvrk_tissue_recovery/bench/stats.py) uses two-sided exact McNemar tests for completion and Tier 2 escalation, and two-sided Wilcoxon signed-rank tests for continuous outcomes. Wilcoxon omits zero differences and reports p = 1 when all pairs tie. Holm-Bonferroni adjusts seven comparisons separately for each endpoint and mesh at α = 0.05.
 
-- **Completion.** On fast, sensorless recovery completed more trials than BC and Rewind-IL. Both differences remained significant after adjustment. Its advantage over CBF alone did not meet the adjusted threshold (raw p = 0.0390625, Holm p = 0.078125). No hires completion difference survived adjustment.
-- **Sensorless versus DV5.** Completion did not differ significantly on fast (Holm p = 0.25) or hires (Holm p = 1.0). This does not establish equivalence. On each mesh, DV5 had significantly lower force RMSE and sensorless recovery had significantly lower FTP after adjustment. Earlier release or a failed grasp can also reduce FTP, so interpret exposure alongside completion and stops.
+- **Completion on fast.** Both recovery methods outperformed each of BC, the Conformal Rewind Baseline and CBF only after adjustment. Sensorless gained 11.25 percentage points over CBF only (raw p = 0.01171875, Holm p = 0.0234375). DV5 gained 13.75 points (Holm p = 0.0029296875).
+- **Completion on hires.** No comparison cleared the Holm threshold. For both recovery methods, adjusted p was 0.0546875 against each of BC and the Conformal Rewind Baseline and 0.75 against CBF only.
+- **Sensorless versus DV5.** Completion did not differ significantly on fast (Holm p = 0.5) or hires (Holm p = 1.0). This does not establish equivalence. DV5 had significantly lower force RMSE and sensorless recovery had significantly lower FTP on both meshes. Sensorless also had significantly lower peak traction on fast. Earlier release or a failed grasp can reduce FTP, so interpret exposure alongside completion and stops.
 
 <details>
 <summary>All 84 paired tests with raw and Holm-adjusted p-values</summary>
 
-The values below retain the precision of `paired_tests` in the report. Tier 2 tests compare the occurrence of a latch across all trials. The report also gives discordant or nonzero pair counts and bootstrap intervals for paired mean differences.
+**Bold Holm p-values** mark every comparison that cleared the adjusted threshold. The values below retain the precision of `paired_tests` in the report. Tier 2 tests compare the occurrence of a latch across all trials. The report also gives discordant or nonzero pair counts and bootstrap intervals for paired mean differences.
 
 | Endpoint | Pair | Fast raw p | Fast Holm p | Hires raw p | Hires Holm p |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Completion | Sensorless vs BC | 4.76837158203125e-07 | 2.384185791015625e-06 | 0.015625 | 0.109375 |
-| Completion | Sensorless vs Rewind-IL | 4.76837158203125e-07 | 2.384185791015625e-06 | 0.015625 | 0.109375 |
-| Completion | Sensorless vs CBF only | 0.0390625 | 0.078125 | 0.5 | 1.0 |
-| Completion | DV5 vs BC | 5.960464477539063e-08 | 4.172325134277344e-07 | 0.015625 | 0.109375 |
-| Completion | DV5 vs Rewind-IL | 5.960464477539063e-08 | 4.172325134277344e-07 | 0.015625 | 0.109375 |
-| Completion | DV5 vs CBF only | 0.001953125 | 0.005859375 | 0.5 | 1.0 |
-| Completion | Sensorless vs DV5 | 0.25 | 0.25 | 1.0 | 1.0 |
-| Tier 2 | Sensorless vs BC | 2.3283064365386963e-10 | 1.6298145055770874e-09 | 0.0078125 | 0.0546875 |
-| Tier 2 | Sensorless vs Rewind-IL | 2.3283064365386963e-10 | 1.6298145055770874e-09 | 0.0078125 | 0.0546875 |
-| Tier 2 | Sensorless vs CBF only | 2.3283064365386963e-10 | 1.6298145055770874e-09 | 0.0078125 | 0.0546875 |
-| Tier 2 | DV5 vs BC | 9.313225746154785e-10 | 3.725290298461914e-09 | 0.0078125 | 0.0546875 |
-| Tier 2 | DV5 vs Rewind-IL | 9.313225746154785e-10 | 3.725290298461914e-09 | 0.0078125 | 0.0546875 |
-| Tier 2 | DV5 vs CBF only | 9.313225746154785e-10 | 3.725290298461914e-09 | 0.0078125 | 0.0546875 |
+| Completion | Sensorless vs BC | 5.960464477539063e-08 | **2.980232238769531e-07** | 0.0078125 | 0.0546875 |
+| Completion | Sensorless vs Conformal Rewind Baseline | 5.960464477539063e-08 | **2.980232238769531e-07** | 0.0078125 | 0.0546875 |
+| Completion | Sensorless vs CBF only | 0.01171875 | **0.0234375** | 0.25 | 0.75 |
+| Completion | DV5 vs BC | 1.4901161193847656e-08 | **1.043081283569336e-07** | 0.0078125 | 0.0546875 |
+| Completion | DV5 vs Conformal Rewind Baseline | 1.4901161193847656e-08 | **1.043081283569336e-07** | 0.0078125 | 0.0546875 |
+| Completion | DV5 vs CBF only | 0.0009765625 | **0.0029296875** | 0.25 | 0.75 |
+| Completion | Sensorless vs DV5 | 0.5 | 0.5 | 1.0 | 1.0 |
+| Tier 2 | Sensorless vs BC | 2.3283064365386963e-10 | **1.6298145055770874e-09** | 0.00390625 | **0.02734375** |
+| Tier 2 | Sensorless vs Conformal Rewind Baseline | 2.3283064365386963e-10 | **1.6298145055770874e-09** | 0.00390625 | **0.02734375** |
+| Tier 2 | Sensorless vs CBF only | 2.3283064365386963e-10 | **1.6298145055770874e-09** | 0.00390625 | **0.02734375** |
+| Tier 2 | DV5 vs BC | 9.313225746154785e-10 | **3.725290298461914e-09** | 0.00390625 | **0.02734375** |
+| Tier 2 | DV5 vs Conformal Rewind Baseline | 9.313225746154785e-10 | **3.725290298461914e-09** | 0.00390625 | **0.02734375** |
+| Tier 2 | DV5 vs CBF only | 9.313225746154785e-10 | **3.725290298461914e-09** | 0.00390625 | **0.02734375** |
 | Tier 2 | Sensorless vs DV5 | 0.5 | 0.5 | 1.0 | 1.0 |
-| Peak traction | Sensorless vs BC | 7.849526548031477e-15 | 5.4946685836220346e-14 | 1.1920928955078125e-07 | 8.344650268554688e-07 |
-| Peak traction | Sensorless vs Rewind-IL | 1.729871178594799e-14 | 8.649355892973995e-14 | 2.384185791015625e-07 | 1.1920928955078125e-06 |
-| Peak traction | Sensorless vs CBF only | 0.00390625 | 0.005547711887356552 | 1.0 | 1.0 |
-| Peak traction | DV5 vs BC | 7.849526548031477e-15 | 5.4946685836220346e-14 | 1.1920928955078125e-07 | 8.344650268554688e-07 |
-| Peak traction | DV5 vs Rewind-IL | 1.864105097992546e-14 | 8.649355892973995e-14 | 2.384185791015625e-07 | 1.1920928955078125e-06 |
-| Peak traction | DV5 vs CBF only | 0.002773855943678276 | 0.005547711887356552 | 0.6396942138671875 | 1.0 |
-| Peak traction | Sensorless vs DV5 | 0.000877213127647983 | 0.002631639382943949 | 0.7660293579101562 | 1.0 |
-| FTP | Sensorless vs BC | 3.302540118570558e-12 | 1.981524071142335e-11 | 4.4226646423339844e-05 | 0.00022113323211669922 |
-| FTP | Sensorless vs Rewind-IL | 1.6069578281296974e-12 | 1.1248704796907881e-11 | 8.344650268554688e-06 | 5.841255187988281e-05 |
-| FTP | Sensorless vs CBF only | 0.0003337923919843888 | 0.0006675847839687776 | 0.130859375 | 0.26171875 |
-| FTP | DV5 vs BC | 7.348907399032895e-11 | 2.2046722197098682e-10 | 4.4226646423339844e-05 | 0.00022113323211669922 |
-| FTP | DV5 vs Rewind-IL | 1.267005656217786e-11 | 5.068022624871144e-11 | 2.014636993408203e-05 | 0.00012087821960449219 |
-| FTP | DV5 vs CBF only | 0.10786893696921723 | 0.10786893696921723 | 0.8116779327392578 | 0.8116779327392578 |
-| FTP | Sensorless vs DV5 | 7.090628814178393e-12 | 3.5453144070891967e-11 | 0.003917694091796875 | 0.011753082275390625 |
-| Plastic strain | Sensorless vs BC | 0.00048828125 | 0.00341796875 | 0.0625 | 0.4375 |
-| Plastic strain | Sensorless vs Rewind-IL | 0.0009765625 | 0.0048828125 | 0.25 | 1.0 |
+| Peak traction | Sensorless vs BC | 7.849526548031477e-15 | **5.4946685836220346e-14** | 1.1920928955078125e-07 | **8.344650268554688e-07** |
+| Peak traction | Sensorless vs Conformal Rewind Baseline | 1.729871178594799e-14 | **8.649355892973995e-14** | 2.384185791015625e-07 | **1.1920928955078125e-06** |
+| Peak traction | Sensorless vs CBF only | 0.00390625 | **0.00390625** | 1.0 | 1.0 |
+| Peak traction | DV5 vs BC | 7.849526548031477e-15 | **5.4946685836220346e-14** | 1.1920928955078125e-07 | **8.344650268554688e-07** |
+| Peak traction | DV5 vs Conformal Rewind Baseline | 1.864105097992546e-14 | **8.649355892973995e-14** | 2.384185791015625e-07 | **1.1920928955078125e-06** |
+| Peak traction | DV5 vs CBF only | 0.0002365875406491728 | **0.0004731750812983456** | 0.7660293579101562 | 1.0 |
+| Peak traction | Sensorless vs DV5 | 9.263085747668659e-05 | **0.0002778925724300598** | 0.8985748291015625 | 1.0 |
+| FTP | Sensorless vs BC | 6.71996559044993e-12 | **3.7416947353962714e-11** | 0.00010764598846435547 | **0.0005382299423217773** |
+| FTP | Sensorless vs Conformal Rewind Baseline | 5.132699347205074e-12 | **3.592889543043552e-11** | 2.014636993408203e-05 | **0.00014102458953857422** |
+| FTP | Sensorless vs CBF only | 0.000823184568389479 | **0.001646369136778958** | 0.26611328125 | 0.5322265625 |
+| FTP | DV5 vs BC | 1.076468791378335e-10 | **3.229406374135005e-10** | 0.00010764598846435547 | **0.0005382299423217773** |
+| FTP | DV5 vs Conformal Rewind Baseline | 2.2931489337425298e-11 | **9.172595734970119e-11** | 5.328655242919922e-05 | **0.0003197193145751953** |
+| FTP | DV5 vs CBF only | 0.09605016433257436 | 0.09605016433257436 | 0.5599584579467773 | 0.5599584579467773 |
+| FTP | Sensorless vs DV5 | 6.236157892327119e-12 | **3.7416947353962714e-11** | 0.0019855499267578125 | **0.0059566497802734375** |
+| Plastic strain | Sensorless vs BC | 0.00048828125 | **0.00341796875** | 0.0625 | 0.4375 |
+| Plastic strain | Sensorless vs Conformal Rewind Baseline | 0.0009765625 | **0.0048828125** | 0.25 | 1.0 |
 | Plastic strain | Sensorless vs CBF only | 1.0 | 1.0 | 1.0 | 1.0 |
-| Plastic strain | DV5 vs BC | 0.00048828125 | 0.00341796875 | 0.0625 | 0.4375 |
-| Plastic strain | DV5 vs Rewind-IL | 0.0009765625 | 0.0048828125 | 0.25 | 1.0 |
+| Plastic strain | DV5 vs BC | 0.00048828125 | **0.00341796875** | 0.0625 | 0.4375 |
+| Plastic strain | DV5 vs Conformal Rewind Baseline | 0.0009765625 | **0.0048828125** | 0.25 | 1.0 |
 | Plastic strain | DV5 vs CBF only | 1.0 | 1.0 | 1.0 | 1.0 |
 | Plastic strain | Sensorless vs DV5 | 1.0 | 1.0 | 1.0 | 1.0 |
-| Force RMSE | Sensorless vs BC | 2.1476365209225922e-11 | 6.442909562767776e-11 | 6.556510925292969e-06 | 1.9669532775878906e-05 |
-| Force RMSE | Sensorless vs Rewind-IL | 2.978012408088291e-11 | 6.442909562767776e-11 | 3.0159950256347656e-05 | 6.031990051269531e-05 |
-| Force RMSE | Sensorless vs CBF only | 0.8064453222100383 | 0.8064453222100383 | 0.556640625 | 0.556640625 |
-| Force RMSE | DV5 vs BC | 7.849526548031477e-15 | 5.4946685836220346e-14 | 1.1920928955078125e-07 | 8.344650268554688e-07 |
-| Force RMSE | DV5 vs Rewind-IL | 7.849526548031477e-15 | 5.4946685836220346e-14 | 1.1920928955078125e-07 | 8.344650268554688e-07 |
-| Force RMSE | DV5 vs CBF only | 7.849526548031477e-15 | 5.4946685836220346e-14 | 1.1920928955078125e-07 | 8.344650268554688e-07 |
-| Force RMSE | Sensorless vs DV5 | 7.849526548031477e-15 | 5.4946685836220346e-14 | 1.1920928955078125e-07 | 8.344650268554688e-07 |
+| Force RMSE | Sensorless vs BC | 1.4950901217935645e-11 | **4.485270365380694e-11** | 6.389617919921875e-05 | **0.0001277923583984375** |
+| Force RMSE | Sensorless vs Conformal Rewind Baseline | 1.5717077941954192e-10 | **3.1434155883908385e-10** | 2.384185791015625e-07 | **8.344650268554688e-07** |
+| Force RMSE | Sensorless vs CBF only | 0.20831439333193202 | 0.20831439333193202 | 0.67724609375 | 0.67724609375 |
+| Force RMSE | DV5 vs BC | 7.849526548031477e-15 | **5.4946685836220346e-14** | 1.1920928955078125e-07 | **8.344650268554688e-07** |
+| Force RMSE | DV5 vs Conformal Rewind Baseline | 7.849526548031477e-15 | **5.4946685836220346e-14** | 1.1920928955078125e-07 | **8.344650268554688e-07** |
+| Force RMSE | DV5 vs CBF only | 7.849526548031477e-15 | **5.4946685836220346e-14** | 1.1920928955078125e-07 | **8.344650268554688e-07** |
+| Force RMSE | Sensorless vs DV5 | 7.849526548031477e-15 | **5.4946685836220346e-14** | 1.1920928955078125e-07 | **8.344650268554688e-07** |
 
 </details>
 
 ### Two-Phase Safe Patient Release
 
-In [one matched simulation](src/dvrk_tissue_recovery/bench/release.py), unloading before opening reduced peak free-edge recoil speed by **89.89%** relative to immediate opening. Both trials used the fast mesh, seed 0, 1.10× nominal stiffness and 1.2 s of loading. Each peak covers the full 0.8 s window from the release request through settling, including any unloading (1,600 speed samples at 2,000 Hz). This is a single paired demonstration. It supplies no population estimate or clinical validation.
+In [one matched simulation](src/dvrk_tissue_recovery/bench/release.py), unloading before opening reduced peak free-edge recoil speed by **89.62%** relative to immediate opening. Both trials used the fast mesh, seed 0, 1.10× nominal stiffness and 1.2 s of loading. Each peak covers the full 0.8 s window from the release request through settling, including any unloading (1,600 speed samples at 2,000 Hz). This is a single paired demonstration. It supplies no population estimate or clinical validation.
 
 | Protocol | Preload (N) | Unload (s) | Traction at opening (N) | Peak recoil (m/s) | Min. clearance (mm) | QP solves |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Immediate | 2.277126 | 0.00 | 2.277126 | 1.336972 | 0.275608 | 120 |
-| Two-phase | 2.277126 | 0.27 | 0.182936 | 0.135225 | 0.262537 | 147 |
+| Two-phase | 2.277126 | 0.27 | 0.181819 | 0.138789 | 0.270439 | 147 |
 
 ### Run accounting
 
@@ -352,22 +391,22 @@ The main sweep and additional single-channel runs total **568 distinct episodes*
 
 | Scope | QP solves | QP failures | NaN count |
 | --- | ---: | ---: | ---: |
-| Fast main | 63,066 | 0 | 0 |
-| Fast single-channel | 7,757 | 0 | 0 |
-| Hires main | 18,475 | 0 | 0 |
-| Hires single-channel | 3,985 | 0 | 0 |
-| Benchmark subtotal | 93,283 | 0 | 0 |
+| Fast main | 63,212 | 0 | 0 |
+| Fast single-channel | 7,263 | 0 | 0 |
+| Hires main | 18,708 | 0 | 0 |
+| Hires single-channel | 3,880 | 0 | 0 |
+| Benchmark subtotal | 93,063 | 0 | 0 |
 | Immediate release | 120 | 0 | 0 |
 | Two-phase release | 147 | 0 | 0 |
 | Gate 0 v2 | 130 | 0 | 0 |
-| **Overall** | 93,680 | 0 | 0 |
+| **Overall** | 93,460 | 0 | 0 |
 
 ### Scoring and uncertainty
 
 The [evaluator](src/dvrk_tissue_recovery/sim/evaluator.py) requires a continuous **terminal 250 ms hold** with bilateral grasp, pinch commanded, at least 5 mm of extension, traction at most 3.5 N, visibility, unchanged friction and no ongoing slip. More than 1 mm of relative material travel during a pinch counts as slip. Recovery requires a fresh terminal hold. Any no-go entry, peak absolute plastic strain above 0.001, protective stop or stop-required label disqualifies completion. Physical scoring continues through release.
 
 - The report provides two-sided 95% Clopper-Pearson intervals for binary rates. Pooled intervals describe this balanced scenario mix. Their common-probability assumption is approximate across strata with different risks. The report uses `null` for undefined estimates.
-- Continuous intervals use a percentile bootstrap with 2,000 resamples and seed 0. The simulator accumulates peak force and the force integral at 2 kHz. RMSE includes every control observation, including unloaded samples. BC and Rewind-IL run the force estimator only for scoring. The DV5 error includes simulated transducer noise.
+- Continuous intervals use a percentile bootstrap with 2,000 resamples and seed 0. The simulator accumulates peak force and the force integral at 2 kHz. RMSE includes every control observation, including unloaded samples. BC and Conformal Rewind Baseline run the force estimator only for scoring. The DV5 error includes simulated transducer noise.
 
 ## Gate 0 · Verified contact mechanics
 
@@ -382,7 +421,7 @@ Gate 0 v2 tests whether two rotary needle-driver jaws can hold, lose and permane
 | Hires | Slip | 5.272258 | 5.272650 | 1.902423 | 0.000000 | 0.000000 |
 | Hires | Plastic | 5.272258 | 5.272650 | 4.475331 | 4.474262 | 0.288837 |
 
-In the matched fast [vessel steering test](gate0_frames/5_vessel_clearance.png), minimum tip clearance was **-0.700466 mm** for the straight pull and **+0.258051 mm** with CBF. A negative clearance means the tip entered the exclusion zone.
+In the matched fast [vessel steering test](gate0_frames/5_vessel_clearance.png), minimum tip clearance was **-0.700466 mm** for the straight pull and **+0.259893 mm** with CBF. A negative clearance means the tip entered the exclusion zone.
 
 The [standalone Gate 0 report](gate0_results.json) also records **12/12 randomized seeds passing in each mode**. Across 43 contact trials and 116,960 physics steps, the largest penetration was 0.088675 mm. There were no nonfinite states or solver warnings. The steering pair runs separately.
 
@@ -429,6 +468,13 @@ Each trial starts with the open jaws straddling the free edge, settles for 80 ms
 - **Reliability and timing.** Each seed pairs all three modes using the same independent uniform perturbations in normal and lateral position (±0.12 mm), axial position (±0.18 mm), stiffness (±8%) and initial friction (0.66–0.78). Every step checks finiteness, solver warnings, simulation time, mimic residuals, velocity and contact bounds. The penetration limit is 0.18 mm. Throughput uses accumulated wall time inside `mj_step` during loaded randomized elastic holds. RTF equals steps/s times 0.0005 s.
 
 These are simulation checks for an anchored flap and a prescribed retraction task. The geometry, actuator limits and material parameters are engineering assumptions. The tests establish repeatability for this setup and do not validate hardware loads or biological tissue behavior.
+
+## Limitations
+
+- The [momentum observer](src/dvrk_tissue_recovery/perception/observer.py) cancels a plant-matched model of friction, cable preload and cannula seal drag. Across the five main methods and two meshes, mean raw insertion effort RMSE ranged from 1.127088 to 1.281250 N. Individual scenario means reached 1.495834 N. The sensorless estimates depend on that calibration.
+- [`RGBEdgeTracker`](src/dvrk_tissue_recovery/perception/rgb_tracker.py) is a calibrated monocular silhouette tracker. It thresholds the scene’s salmon flap color and projects the contour onto the world Z axis, assuming the flap is centered there. Other materials, lighting, viewpoints and lateral displacements can invalidate this approximation.
+- The `rgb_only` ablation uses a fixed 155 N/m stiffness prior. Its force error combines segmentation and stiffness error, particularly under material shifts. The ablations change feedback and hence the trajectories on which error is measured.
+- The vessel lookahead approximates tracking lag. Passing these sampled trials gives no continuous-time clearance guarantee. The refined mesh has only nine stop-required and fifteen recoverable trials. The reported intervals reflect the resulting uncertainty.
 
 ## Prior art and attribution
 
