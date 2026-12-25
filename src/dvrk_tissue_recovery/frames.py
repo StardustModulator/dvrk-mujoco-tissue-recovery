@@ -3,9 +3,9 @@ import numpy as np
 import mujoco as mj
 from PIL import Image, ImageDraw, ImageFont
 
-from .arm import ROOT, require
-from .scene import NX, NY, RADIUS
-from .trial import STATE
+from .sim.arm import equality_counts, require
+from .sim.scene import NX, NY, RADIUS
+from .sim.trial import STATE
 
 HEIGHT, WIDTH = 672, 864
 SPAN, CENTER = .078, .122
@@ -72,7 +72,7 @@ def label(draw, xy, value, size, color=INK, bold=False, anchor="lm"):
     draw.text(xy, value, font=font, fill=color, anchor=anchor)
 
 
-def save_frame(renderer, trial, filename, title, comparisons, detail_phase, stats):
+def save_frame(renderer, trial, root, filename, title, comparisons, detail_phase, stats):
     page = Image.new("RGB", (1440, 1000), PAPER)
     draw = ImageDraw.Draw(page)
     label(draw, (36, 47), f"0{filename[0]}    {title}", 35, bold=True)
@@ -107,41 +107,41 @@ def save_frame(renderer, trial, filename, title, comparisons, detail_phase, stat
     for i, (name, value) in enumerate(stats):
         label(draw, (36+i*352, 915), name.upper(), 16, MUTED, True)
         label(draw, (36+i*352, 958), value, 26, INK, True)
-    path = ROOT / "gate0_frames" / filename
+    path = root / "gate0_frames" / filename
     path.parent.mkdir(exist_ok=True)
     page.save(path)
     with Image.open(path) as check:
         check.verify()
-    return str(path.relative_to(ROOT))
+    return str(path.relative_to(root))
 
 
-def proof(trial, result):
+def proof(trial, result, root):
     paths = []
     with mj.Renderer(trial.m, height=HEIGHT, width=WIDTH) as renderer:
         s = result["samples"]
         if trial.mode == "elastic":
             p = s["pinch"]
-            paths.append(save_frame(renderer, trial, "1_pinch.png", "Friction pinch",
+            paths.append(save_frame(renderer, trial, root, "1_pinch.png", "Friction pinch",
                          [("settle", "OPEN"), ("pinch", "PINCHED")], "pinch",
                          [("Jaw 1 normal force", f'{1000*p["normal_N"][0]:.1f} mN'),
                           ("Jaw 2 normal force", f'{1000*p["normal_N"][1]:.1f} mN'),
                           ("Sliding friction", f'{p["mu"]:.2f}'),
-                          ("Grasp constraints", "0")]))
-            paths.append(save_frame(renderer, trial, "2_elastic_stretch.png", "Elastic springback",
+                          ("Grasp constraints", str(equality_counts(trial.m)["neq_grasp"]))]))
+            paths.append(save_frame(renderer, trial, root, "2_elastic_stretch.png", "Elastic springback",
                          [("hold", "UNDER LOAD"), ("relax", "AFTER RELEASE")], "hold",
                          [("Arm retraction", f'{s["hold"]["retraction_mm"]:.2f} mm'),
                           ("Recovered stretch", f'{result["recovered_mm"]:.2f} mm'),
                           ("Plastic strain", f'{result["plastic_max"]:.4f}'),
                           ("Permanent set", f'{result["permanent_set_fraction"]:.4%}')]))
         elif trial.mode == "slip":
-            paths.append(save_frame(renderer, trial, "3_slip.png", "Wet slip",
+            paths.append(save_frame(renderer, trial, root, "3_slip.png", "Wet slip",
                          [("before_drop", "BEFORE DROP"), ("hold", "SLIPPED FREE")], "hold",
                          [("Sliding friction", f'{trial.specimen.mu:.2f}  →  {result["observed_wet_mu"]:.2f}'),
                           ("Slide in contact", f'{result["sliding_to_last_contact_mm"]:.2f} mm'),
                           ("Total relative travel", f'{result["slip_mm"]:.2f} mm'),
                           ("Contacts left", str(sum(s["hold"]["contacts"])))]))
         else:
-            paths.append(save_frame(renderer, trial, "4_plastic_yield.png", "Plastic yield",
+            paths.append(save_frame(renderer, trial, root, "4_plastic_yield.png", "Plastic yield",
                          [("hold", "UNDER LOAD"), ("relax", "AFTER RELEASE")], "hold",
                          [("Arm retraction", f'{s["hold"]["retraction_mm"]:.2f} mm'),
                           ("Residual stretch", f'{result["residual_mm"]:.2f} mm'),

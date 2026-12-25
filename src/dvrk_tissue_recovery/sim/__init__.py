@@ -6,9 +6,15 @@ import sys
 if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
     os.environ.setdefault("MUJOCO_GL", "egl")
 
+from .arm import check_arm, equality_counts, inspect_arm
 from .disturbance import TransmissionDisturbance
 from .evaluator import GroundTruthEvaluator
 from .faults import FaultInjector
 from .runner import DVRKTissueEnv
+from .scene import Specimen
+from .trial import Trial
 
-__all__ = ["DVRKTissueEnv", "FaultInjector", "GroundTruthEvaluator", "TransmissionDisturbance"]
+__all__ = [
+    "DVRKTissueEnv", "FaultInjector", "GroundTruthEvaluator", "TransmissionDisturbance",
+    "Specimen", "Trial", "check_arm", "equality_counts", "inspect_arm",
+]

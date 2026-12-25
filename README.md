@@ -6,7 +6,7 @@ Can a controller tell a slipping grasp from a permanently stretching strip, then
 
 ## Run locally
 
-Use Python 3.11 or 3.13 in a virtual environment from the repository root. On Ubuntu, install Mesa, FFmpeg with libx264 and ffprobe, and DejaVu Sans. The editable install keeps the bundled MJCF and mesh paths available.
+Use Python 3.11 or 3.13 in a virtual environment from the repository root. On Ubuntu, install Mesa, FFmpeg with libx264 and ffprobe, and DejaVu Sans. Both editable installs and wheels contain the MJCF files, meshes and source manifest.
 
 ```bash
 sudo apt-get install libosmesa6 libegl1 libgl1-mesa-dri ffmpeg fonts-dejavu-core
@@ -16,7 +16,7 @@ python -m pytest
 MUJOCO_GL=egl dvrk-demo --output demo/dvrk_tissue_recovery_demo.mp4
 ```
 
-Use `MUJOCO_GL=egl` on systems with EGL. The [CI matrix](.github/workflows/ci.yml) probes OSMesa first and falls back to EGL. Both Python versions run the full discovered suite. The integration checks cover the MuJoCo import boundary, plastic-state reset, CRTK interface parity, plausible masses, absence of grasp welds and QP feasibility, along with wet-slip recovery, prolonged occlusion and the demo CLI. Run `python -m pytest tests/test_bench.py` for the isolated CPU benchmark and encoder tests.
+Use `MUJOCO_GL=egl` on systems with EGL. The [CI matrix](.github/workflows/ci.yml) probes OSMesa first and falls back to EGL. Both Python versions run the full discovered suite. The integration checks cover the MuJoCo import boundary, plastic-state reset, CRTK adapter behavior, plausible masses, absence of grasp welds and QP feasibility, along with wet-slip recovery, prolonged occlusion and the demo CLI. Run `python -m pytest tests/test_bench.py` for the isolated CPU benchmark and encoder tests.
 
 ### Video and telemetry
 
@@ -45,6 +45,46 @@ Five modules separate observations, decisions and evaluation. The one-way observ
 | `perception` | Estimate traction, uncertainty, strain and contact regime from observations. Distinguish slip, yield onset and occlusion. |
 | `control` | Filter the base action with a control barrier function quadratic program (CBF-QP). Tier 1 can unload and regrasp. Tier 2 commands release and locks automatic resumption. |
 | `bench` | Train the base policy, pair scenarios, score episodes against withheld ground truth, quantify uncertainty and render synchronized video. |
+
+### CRTK arm and jaw
+
+The [ROS-free adapter](src/dvrk_tissue_recovery/crtk/adapter.py) implements a subset of CRTK in SI units. It represents SE(3) poses with 4 × 4 NumPy arrays in place of `PyKDL.Frame`. Measurements include simulation time in seconds by default. With `extra=False`, joint state returns just `(position, velocity, effort)` and single measurements return an array.
+
+```python
+from dvrk_tissue_recovery import DVRKTissueEnv
+
+env = DVRKTissueEnv()
+arm = env.arm
+world_pose, time_s = arm.measured_cp()
+local_pose = arm.local.measured_cp(extra=False)  # moving trocar frame
+grasp = arm.jaw.close()
+assert grasp.wait(is_busy=True)
+while grasp.is_busy():
+    env.step()
+goal = arm.measured_cp(extra=False)
+goal[2, 3] -= .001
+assert arm.move_cp(goal).wait()
+env.close()
+```
+
+- **Moves** interpolate joint targets or Cartesian translation and rotation. Arm and jaw moves run independently. `wait()` advances the same simulation as `env.step()` and returns false on cancellation or timeout. Completion means the last setpoint reached the drives. Contact can keep the measured pose from reaching it.
+- **Jaws** use the per-blade angle `(q1 - q2) / 2` in radians. `close()` targets the strip pinch at 0.038 rad and `open()` targets 0.24 rad. The [dvrk_python presets](https://github.com/jhu-dvrk/dvrk_python/blob/main/src/dvrk/psm.py) of −20° and +60° map to those same targets. Other `move_jp` and `servo_jp` angles pass through within the hinge range, with invalid angles rejected. Only the benchmark helper `step_cartesian_velocity` limits its jaw policy to the pinch-to-open interval.
+- **Cartesian control** uses world axes at the tool center. `servo_cv` integrates one tick of linear and angular velocity, compensating for mount motion. `servo_cf` applies a force and torque through the Jacobian transpose, subject to actuator limits. `hold()` latches measured positions, `free()` commands zero effort and `disable()` also rejects motion until re-enabled.
+
+### Optional ROS 2 bridge
+
+Create `ROS2Bridge(env.arm, namespace="PSM1")` from `dvrk_tissue_recovery.crtk`. Its [topic mapping](src/dvrk_tissue_recovery/crtk/ros2_bridge.py) follows a subset of [dvrk_simulator_base](https://github.com/jhu-dvrk/dvrk_simulator_base/blob/main/dvrk_simulator_base/ros_interface.py). `bridge.snapshot()` returns ROS-shaped dictionaries keyed by absolute topic. For example, `bridge.dispatch("/PSM1/jaw/servo_jp", {"position": [0.12]})` sets a jaw target for the next tick.
+
+| Direction | Topics under `/PSM1/` | ROS 2 type |
+| --- | --- | --- |
+| Publish | `measured_js`, `setpoint_js`, `jaw/measured_js`, `jaw/setpoint_js` | `sensor_msgs/msg/JointState` |
+| Publish | `measured_cp`, `setpoint_cp`, `local/measured_cp` | `geometry_msgs/msg/PoseStamped` |
+| Publish | `operating_state` | `crtk_msgs/msg/OperatingState` |
+| Subscribe | `servo_jp`, `move_jp`, `jaw/servo_jp`, `jaw/move_jp`, `jaw/servo_jf` | `sensor_msgs/msg/JointState` |
+| Subscribe | `servo_cp`, `move_cp` | `geometry_msgs/msg/PoseStamped` |
+| Subscribe | `state_command` | `crtk_msgs/msg/StringStamped` |
+
+With ROS 2 and the message packages installed, call `bridge.attach(node)` on your own node. Spin it and call `bridge.publish()` after each simulation step on the same thread. When dependencies are missing, `attach` returns false and dictionary mode remains available.
 
 ## Paired out-of-distribution benchmark
 
@@ -169,7 +209,7 @@ The paired views use a common orthographic scale. Arrows report the mean free-ed
 
 ### Arm and contact model
 
-[The stand-alone MJCF](assets/psm_classic.xml) retains the Classic DH chain and passive linkage transforms from the Day-0 PSM1 conversion. The visuals use the expanded JHU Classic URDF poses, including the 4162 shaft base, 0091 wrist and 006 tip. The bench rotates the whole PSM about the world X axis so the shaft points upward and the sheet hangs under gravity. The arm uses ideal gravity compensation.
+[The stand-alone MJCF](src/dvrk_tissue_recovery/assets/psm_classic.xml) retains the Classic DH chain and passive linkage transforms from the Day-0 PSM1 conversion. The visuals use the expanded JHU Classic URDF poses, including the 4162 shaft base, 0091 wrist and 006 tip. The bench rotates the whole PSM about the world X axis so the shaft points upward and the sheet hangs under gravity. The arm uses ideal gravity compensation.
 
 - **Mass and inertia.** The Classic model uses **geometry-estimated nominal inertials (uncalibrated; real dVRK system-ID parameters are not publicly released)**. Here this refers to the specific physical Classic arm represented by this model. The estimates use the Day-0 collision-volume centers and principal axes. Link mass and all three principal moments scale together by 0.305 for the large arm links and 0.45 for the adaptor and housing. The roll and virtual pitch frame retain their estimates. The small wrist-pitch, wrist-yaw and individual jaw masses are 1.5, 0.6 and 0.35 g respectively. Moving mass totals 1.8080809935 kg. The verifier checks each mass, positive principal moments and the inertia triangle inequalities.
 - **Actuation.** Nominal caps are 3 N·m at yaw and pitch, 15 N at insertion, 0.12 N·m at roll, 0.08 N·m at each wrist axis and 0.015 N·m per jaw. Mirrored position commands drive the two physical hinges directly. Their physical opening range is 0 to 0.69813 rad per side. The URDF's virtual negative closure command would cross the blades, so the model stops at face contact. The only equalities are the five pitch mimics.
@@ -178,7 +218,7 @@ The paired views use a common orthographic scale. Arrows report the mean free-ed
 
 ### What is measured
 
-The [scene builder](src/dvrk_tissue_recovery/scene.py) makes a 5 × 21 triangular flex grid spanning 3.08 × 36 mm, with 0.74 mm thickness, 0.37 mm contact radius and nominal density 1,000 kg/m³. Only the top row is pinned. Stretch and bending elasticity use 30 kPa Young's modulus, Poisson ratio 0.3 and damping 0.005 s. Stretch yield is 0.4 and bending yield is disabled. Contact uses the sheet's higher friction priority, an elliptic cone and a 0.5 ms discrete step. Sheet self-contact is omitted for this uniaxial test.
+The [scene builder](src/dvrk_tissue_recovery/sim/scene.py) makes a 5 × 21 triangular flex grid spanning 3.08 × 36 mm, with 0.74 mm thickness, 0.37 mm contact radius and nominal density 1,000 kg/m³. Only the top row is pinned. Stretch and bending elasticity use 30 kPa Young's modulus, Poisson ratio 0.3 and damping 0.005 s. Stretch yield is 0.4 and bending yield is disabled. Contact uses the sheet's higher friction priority, an elliptic cone and a 0.5 ms discrete step. Sheet self-contact is omitted for this uniaxial test.
 
 Each trial starts with the open jaws straddling the free edge, settles for 80 ms, closes for 150 ms and holds the pinch for 60 ms. Both jaws target 0.038 rad in magnitude. The arm retracts via insertion, holds for 120 ms, opens over 200 ms and lets the strip relax for 250 ms. Only actuator commands and, in the wet trial, sliding friction change during motion.
 
@@ -199,10 +239,10 @@ These are simulation checks for a narrow strip and a prescribed axial pull. The 
 
 ## Assets and licensing
 
-The project uses the [MIT license](LICENSE). See [NOTICE](NOTICE) for the JHU and Zixing Jiang licenses, upstream CAD mapping and Intuitive Surgical disclaimer. To restore assets from a local checkout, run the following command.
+The project uses the [MIT license](LICENSE). See [NOTICE](NOTICE) for the JHU license, upstream CAD mapping and Intuitive Surgical disclaimer. To restore assets from a local checkout, run the following command.
 
 ```bash
-"$PY" scripts/fetch_dvrk_meshes.py --source /workspace/dvrk-mujoco-day0/dvrk_model
+"$PY" scripts/fetch_dvrk_meshes.py --source /path/to/dvrk_model
 ```
 
-Without arguments the fetcher downloads only the [manifest](assets/meshes.json) files at the pinned JHU commit. It verifies the source hashes and the converted housing STL before writing. Conversion uses trimesh 5.2.6 and pycollada 0.9.3 from the supplied environment. Offline `--check` uses only Python's standard library.
+Without arguments the fetcher downloads only the [manifest](src/dvrk_tissue_recovery/assets/meshes.json) files at the pinned JHU commit. It verifies the source hashes and the converted housing STL before writing. The bundled housing STL was converted with trimesh 5.2.6 and pycollada 0.9.3. Offline `--check` uses only Python's standard library.

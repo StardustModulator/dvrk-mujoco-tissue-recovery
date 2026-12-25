@@ -1,12 +1,11 @@
 """Classic PSM structure, collision and full-travel mechanical checks."""
 from itertools import product
-from pathlib import Path
 
 import mujoco as mj
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
-PSM = ROOT / "assets" / "psm_classic.xml"
+from ..assets import PSM_CLASSIC
+
 DRIVES = ("yaw", "pitch", "insertion", "roll", "wrist_pitch", "wrist_yaw", "jaw_1", "jaw_2")
 MIMICS = ("pitch_2", "pitch_4", "pitch_6", "pitch_5", "pitch_3")
 RATIOS = np.array([1, -1, 1, -1, 1])
@@ -67,6 +66,14 @@ def check_structure(m):
     return pads
 
 
+def equality_counts(m: mj.MjModel) -> dict[str, int]:
+    """Count potential rigid grasp constraints, including inactive ones."""
+    weld = m.eq_type == mj.mjtEq.mjEQ_WELD
+    connect = m.eq_type == mj.mjtEq.mjEQ_CONNECT
+    return dict(neq=m.neq, neq_grasp=int(np.count_nonzero(weld | connect)),
+                welds=int(np.count_nonzero(weld)))
+
+
 def inspect_arm(m):
     pads = check_structure(m)
     links = {}
@@ -89,7 +96,7 @@ def inspect_arm(m):
                 collision_geoms=int(np.count_nonzero(m.geom_contype & 1)),
                 excluded_pairs=[[m.body(sig >> 16).name, m.body(sig & 65535).name]
                                 for sig in m.exclude_signature],
-                out_of_range_self_contact_probe_mm=depth, neq=m.neq, neq_grasp=0, welds=0,
+                out_of_range_self_contact_probe_mm=depth, **equality_counts(m),
                 effort_limits_Nm_or_N=dict(zip(DRIVES, m.actuator_forcerange[:, 1].tolist())))
 
 
@@ -154,5 +161,5 @@ def sweep(m, dynamic):
 
 
 def check_arm():
-    model = mj.MjModel.from_xml_path(str(PSM))
+    model = mj.MjModel.from_xml_path(str(PSM_CLASSIC))
     return dict(**inspect_arm(model), fk=sweep(model, False), dynamic=sweep(model, True))

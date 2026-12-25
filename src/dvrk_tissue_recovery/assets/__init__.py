@@ -1,7 +1,10 @@
-"""Paths to the repository MJCFs, independent of the caller's working directory."""
+"""Package resources for editable installs and unpacked wheels."""
+from importlib.resources import files
 from pathlib import Path
 
-ASSET_DIR = Path(__file__).resolve().parents[3] / "assets"
+# MuJoCo resolves <include>, <model> and meshdir relative to these files.
+# Keep the installed directory intact instead of extracting single XMLs.
+ASSET_DIR = Path(files("dvrk_tissue_recovery.assets"))
 PSM_CLASSIC = ASSET_DIR / "psm_classic.xml"
 TISSUE_FAST = ASSET_DIR / "tissue_fast.xml"
 TISSUE_HIRES = ASSET_DIR / "tissue_hires.xml"

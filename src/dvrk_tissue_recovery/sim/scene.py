@@ -5,7 +5,8 @@ import xml.etree.ElementTree as ET
 import mujoco as mj
 import numpy as np
 
-from .arm import PSM
+from ..assets import PSM_CLASSIC
+from ..crtk import JAW_CLOSE as CLOSE, JAW_OPEN as OPEN
 
 NX, NY = 5, 21
 DX, DY = .00077, .0018
@@ -15,8 +16,6 @@ LENGTH = (NY-1)*DY
 MASS = 1000 * THICKNESS * LENGTH * (NX-1)*DX
 YIELD = .4
 START = .12
-OPEN = .24
-CLOSE = .038
 WET = .2
 DROP_AT = .005
 
@@ -38,8 +37,8 @@ class Specimen:
 
 
 def build(specimen):
-    root = ET.parse(PSM).getroot()
-    root.find("compiler").set("meshdir", str(PSM.parent / "meshes"))
+    root = ET.parse(PSM_CLASSIC).getroot()
+    root.find("compiler").set("meshdir", str(PSM_CLASSIC.parent / "meshes"))
     world = root.find("worldbody")
     # Rotate the whole robot, including the base. The RCM remains at the origin.
     arm = ET.Element("frame", quat="0 1 0 0")

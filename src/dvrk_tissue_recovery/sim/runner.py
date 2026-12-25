@@ -9,11 +9,11 @@ import numpy as np
 from ..assets import SCENE, TISSUE_FAST, tissue_path
 from ..contracts import CRTKObservation, FaultSpec, VisualEdgeObservation
 from ..crtk import CRTKArm
-from ..scene import CLOSE, OPEN, START
 from .disturbance import TransmissionDisturbance
 from .evaluator import GroundTruthEvaluator
 from .faults import FaultInjector
 from .kinematics import ARM, DRIVEN, JAW_1, JAW_2, MOUNT, Kinematics, tool_pose
+from .scene import CLOSE, OPEN, START
 
 
 class DVRKTissueEnv:
@@ -46,9 +46,10 @@ class DVRKTissueEnv:
         self._kinematics = Kinematics(m, d)
         self._home = np.array([0., 0., START, 0., 0., 0., OPEN])
         self.arm = CRTKArm(self._kinematics.forward, self._kinematics.inverse,
-                           self._home, m.jnt_range[ARM])
-        self._jaw_gain = m.actuator_gainprm[6:].copy()
-        self._jaw_bias = m.actuator_biasprm[6:].copy()
+                           self._home, m.jnt_range[ARM], dt=self.dt, step=self.step,
+                           jaw_limits=tuple(m.jnt_range[JAW_1]))
+        self._gain = m.actuator_gainprm.copy()
+        self._bias = m.actuator_biasprm.copy()
         self._renderer = None
         self.evaluator = GroundTruthEvaluator(m, d)
         self.reset(seed=seed)
@@ -65,7 +66,8 @@ class DVRKTissueEnv:
         d.plastic.fill(0.)
         self.arm.enable()
         self.arm.home()
-        self._jaw_mode(None)
+        m.actuator_gainprm[:] = self._gain
+        m.actuator_biasprm[:] = self._bias
         d.qpos[ARM] = self._home[:6]
         d.qpos[JAW_1], d.qpos[JAW_2] = OPEN, -OPEN
         d.ctrl[:] = d.qpos[DRIVEN]
@@ -81,16 +83,19 @@ class DVRKTissueEnv:
         self._gauge0 = self._edge_gaps()
         return self._observe()
 
-    def _jaw_mode(self, torque: float | None) -> None:
+    def _drive_mode(self, drives: slice, start: np.ndarray, target: np.ndarray,
+                    effort: np.ndarray | None) -> None:
+        """Switch a bank of position actuators to direct effort or back."""
         m = self.model
-        if torque is None:
-            m.actuator_gainprm[6:] = self._jaw_gain
-            m.actuator_biasprm[6:] = self._jaw_bias
-        else:
-            # Each physical motor supplies half the generalized opening torque.
-            # The MJCF actuator force limits remain active in both modes.
-            m.actuator_gainprm[6:, 0] = 1.
-            m.actuator_biasprm[6:] = 0.
+        if effort is not None:
+            # Keep MJCF force limits active. Never interpolate from radians to Nm.
+            m.actuator_gainprm[drives, 0] = 1.
+            m.actuator_biasprm[drives] = 0.
+            start[drives] = target[drives] = effort
+        elif m.actuator_biasprm[drives.start, 1] == 0.:
+            m.actuator_gainprm[drives] = self._gain[drives]
+            m.actuator_biasprm[drives] = self._bias[drives]
+            start[drives] = self.data.qpos[DRIVEN][drives]
 
     def step_cartesian_velocity(self, ee_vel_cmd: np.ndarray, jaw_pos_cmd: float
                                 ) -> CRTKObservation:
@@ -102,30 +107,23 @@ class DVRKTissueEnv:
         cp, _ = self.arm.setpoint_cp()
         cp[:3, 3] += self.dt * velocity
         self.arm.servo_cp(cp)
-        self.arm.jaw.servo_jp(jaw_pos_cmd)
+        # The strip policy was trained within this task-specific pinch range.
+        self.arm.jaw.servo_jp(np.clip(jaw_pos_cmd, CLOSE, OPEN))
         return self.step()
 
     def step(self) -> CRTKObservation:
         """Advance one command interval and publish exactly one new sample."""
         m, d = self.model, self.data
+        positions, effort, torque = self.arm._advance()
         start = d.ctrl.copy()
         target = np.empty(8)
-        target[:6] = self.arm.setpoint_js()[0]
-        torque = self.arm._jaw_torque
-        was_position = m.actuator_biasprm[6, 1] != 0.
-        self._jaw_mode(torque)
-        if torque is None:
-            if not was_position:
-                start[6:] = d.qpos[JAW_1:JAW_2 + 1]
-            # Saturate virtual negative closure and wide opening at the verified
-            # Gate 0 drive targets. Both hinges remain free to deflect on contact.
-            angle = np.clip(self.arm.jaw.setpoint_js()[0][0], CLOSE, OPEN)
-            target[6:] = angle, -angle
-            closing = angle < .06
-        else:
-            target[6:] = torque / 2, -torque / 2
-            start[6:] = target[6:]
-            closing = torque < 0.
+        target[:7] = positions
+        target[7] = -positions[6]
+        self._drive_mode(slice(0, 6), start, target, effort)
+        # Each motor supplies half the generalized torque on mirrored hinges.
+        jaw_effort = None if torque is None else np.array([torque / 2, -torque / 2])
+        self._drive_mode(slice(6, 8), start, target, jaw_effort)
+        closing = positions[6] < .06 if torque is None else torque < 0.
         delta = (target - start) / self._steps
         time = d.time
         for i in range(1, self._steps + 1):
@@ -158,15 +156,15 @@ class DVRKTissueEnv:
         base = np.eye(4)
         base[:3, :3] = d.xmat[m.body("trocar").id].reshape(3, 3)
         base[:3, 3] = d.xpos[m.body("trocar").id]
-        ee_vel = jac @ d.qvel[ARM]
-        ee_vel[1] += d.qvel[MOUNT]
+        base_twist = np.zeros(6)
+        base_twist[1] = d.qvel[MOUNT]
 
         # One conjugate pair for the mirrored hinges: angle = (q1-q2)/2,
         # torque = tau1-tau2. Motor samples are latched for all CRTK getters.
         motor = self.disturbance.sample(d.actuator_force)
         self.arm._publish(np.r_[d.qpos[ARM], (d.qpos[JAW_1] - d.qpos[JAW_2]) / 2],
                           np.r_[d.qvel[ARM], (d.qvel[JAW_1] - d.qvel[JAW_2]) / 2],
-                          np.r_[motor[:6], motor[6] - motor[7]], d.time, pose, base, jac)
+                          np.r_[motor[:6], motor[6] - motor[7]], d.time, pose, base, jac, base_twist)
         jp, jv, jf, time = self.arm.measured_js()
         jaw, speed, effort, _ = self.arm.jaw.measured_js()
 
@@ -179,7 +177,8 @@ class DVRKTissueEnv:
             time, edge, (edge - self._edge) / self.dt, float(rest[2] - edge[2]),
             local_strain=float(np.max(gap_change / self._gauge0))))
         self._edge = edge.copy()
-        return CRTKObservation(time, jp, jv, jf, self.arm.measured_cp()[0], ee_vel,
+        return CRTKObservation(time, jp, jv, jf, self.arm.measured_cp(False),
+                               self.arm.measured_cv(False),
                                float(jaw[0]), float(speed[0]), float(effort[0]), visual,
                                self.evaluator.traction_N if self.oracle else None)
 

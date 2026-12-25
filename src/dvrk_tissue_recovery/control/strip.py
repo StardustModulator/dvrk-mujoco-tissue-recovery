@@ -7,8 +7,8 @@ from math import sin
 import numpy as np
 
 from ..contracts import RecoveryAction, RegimeEstimate
-from .baselines import CBFNoRecoveryController, FullSafetyRecoveryController
 from .cbf_qp import RobustISSfCBFQP, SphereFixture
+from .safety_fsm import SafetySupervisor
 
 
 class StripController:
@@ -18,9 +18,9 @@ class StripController:
         qp = RobustISSfCBFQP(
             F_max=.025, K_eff=4.8, eps_max=.15, strain_reserve_m=.0002, alpha_force=10.,
             fixtures=[SphereFixture([0., .01, .11], .004)])
-        self.control = (FullSafetyRecoveryController(
+        self._step = (SafetySupervisor(
             qp, recovery_time_s=.54, saturation_timeout_s=.20, occlusion_timeout_s=.70,
-            regrasp_depth_m=.0023) if recovery else CBFNoRecoveryController(qp))
+            regrasp_depth_m=.0023).step if recovery else qp.solve)
         self.previous = None
         self.retried = False
 
@@ -52,7 +52,7 @@ class StripController:
             u[2] = 0.
         if est.regime is RegimeEstimate.YIELD_ONSET:
             u[2] = max(0., u[2])
-        cmd = self.control.step(obs, est, u, jaw)
+        cmd = self._step(obs, est, u, jaw)
         self.retried |= cmd.recovery_action == RecoveryAction.REGRASP
         # The arm integrates a mount-relative setpoint. Cancel measured
         # support motion even when holding a fixed world pose.

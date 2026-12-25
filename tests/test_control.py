@@ -15,9 +15,8 @@ from dvrk_tissue_recovery.contracts import (
     SafetyTier, VisualEdgeObservation,
 )
 from dvrk_tissue_recovery.control import (
-    CBFNoRecoveryController, CylinderFixture, FullSafetyRecoveryController,
-    PlaneFixture, RewindILController, RobustISSfCBFQP, SafetySupervisor,
-    SphereFixture, UnconstrainedController,
+    CylinderFixture, PlaneFixture, RobustISSfCBFQP, SafetySupervisor,
+    SphereFixture, StripController,
 )
 
 PULL = np.array([0., 0., -0.02])
@@ -291,21 +290,13 @@ def test_invalid_sensor_data_stops_and_latches():
     np.testing.assert_array_equal(stopped.ee_vel_cmd, np.zeros(3))
 
 
-def test_ablation_policies():
-    obs, est = observation(), estimate(RegimeEstimate.SLIP, force=0.025)
-    straight = UnconstrainedController().step(obs, est, 5 * PULL, 0.1)
-    np.testing.assert_array_equal(straight.ee_vel_cmd, 5 * PULL)
-    assert straight.jaw_pos_cmd == 0.1 and not straight.cbf_active
-    rewind = RewindILController(rewind_steps=2)
-    for i in (1, 2, 3):
-        rewind.step(obs, estimate(), i * PULL, i * 0.04)
-    for i in (3, 2):
-        reverse = rewind.step(obs, est, PULL, CLOSED)
-        np.testing.assert_array_equal(reverse.ee_vel_cmd, -i * PULL)
-        assert reverse.jaw_pos_cmd == i * 0.04 and not reverse.cbf_active
-    np.testing.assert_array_equal(rewind.step(obs, est, PULL, CLOSED).ee_vel_cmd, np.zeros(3))
-    filtered = CBFNoRecoveryController().step(obs, est, PULL, CLOSED)
+def test_strip_controller_ablation():
+    obs = observation(xyz=(0., 0., .12))
+    est = estimate(RegimeEstimate.SLIP, force=.025)
+    action = np.r_[PULL, CLOSED]
+    filtered = StripController(recovery=False)(obs, est, action)
     assert filtered.cbf_active and filtered.safety_tier is SafetyTier.NOMINAL
-    full = FullSafetyRecoveryController().step(obs, est, PULL, CLOSED)
+    assert filtered.recovery_action is RecoveryAction.TRACK_POLICY
+    full = StripController(recovery=True)(obs, est, action)
     assert full.recovery_action is RecoveryAction.REGRASP
-    assert all(isinstance(cmd, CBFCommand) for cmd in (straight, reverse, filtered, full))
+    assert all(isinstance(cmd, CBFCommand) for cmd in (filtered, full))

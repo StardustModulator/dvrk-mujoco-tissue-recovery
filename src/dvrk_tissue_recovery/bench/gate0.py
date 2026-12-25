@@ -10,8 +10,8 @@ import numpy as np
 
 from .. import frames
 from ..contracts import RegimeEstimate, SafetyTier
-from ..scene import DX, LENGTH, NX, NY, THICKNESS, Specimen
-from ..trial import Trial
+from ..sim.scene import DX, LENGTH, NX, NY, THICKNESS, Specimen
+from ..sim.trial import Trial
 from .demo import Telemetry, render_split_screen_video
 
 

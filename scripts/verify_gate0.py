@@ -9,15 +9,16 @@ import platform
 import sys
 
 os.environ.setdefault("MUJOCO_GL", "egl")
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 
 import mujoco as mj
 import numpy as np
 
-from dvrk_tissue_recovery.arm import ROOT, check_arm, require
+from dvrk_tissue_recovery.sim.arm import check_arm, require
 from dvrk_tissue_recovery.frames import proof
-from dvrk_tissue_recovery.scene import DX, DY, MASS, NX, NY, THICKNESS, WET, YIELD, Specimen
-from dvrk_tissue_recovery.trial import MODES, PENETRATION_LIMIT_MM, Trial, check_plastic_units
+from dvrk_tissue_recovery.sim.scene import DX, DY, MASS, NX, NY, THICKNESS, WET, YIELD, Specimen
+from dvrk_tissue_recovery.sim.trial import MODES, PENETRATION_LIMIT_MM, Trial, check_plastic_units
 
 OUTPUT = ROOT / "gate0_results.json"
 
@@ -40,7 +41,7 @@ def verify(results, seeds):
         results["nplastic"] = trial.m.nplastic
         result = nominal[mode] = trial.run()
         require(result["passed"], f"Nominal {mode} failed {result['checks']}")
-        frames.extend(proof(trial, result))
+        frames.extend(proof(trial, result, ROOT))
     require(len(frames) == 4, "Incomplete render set")
 
     rows = results["randomized_trials"] = []
