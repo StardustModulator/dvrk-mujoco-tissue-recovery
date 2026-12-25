@@ -1,0 +1,30 @@
+<mujoco model="Classic PSM tensile test">
+  <compiler angle="radian"/>
+  <asset>
+    <model name="classic" file="psm_classic.xml"/>
+  </asset>
+  <visual>
+    <global offwidth="1280" offheight="960"/>
+    <map znear=".0005" zfar="10"/>
+    <quality shadowsize="2048" offsamples="4"/>
+    <headlight ambient=".18 .18 .20" diffuse=".28 .28 .30" specular=".16 .17 .2"/>
+  </visual>
+  <worldbody>
+    <!-- Inverted RCM. Only the robot moves with the trocar. -->
+    <body name="trocar" mocap="true" quat="0 1 0 0">
+      <attach model="classic" prefix="arm/"/>
+    </body>
+    <camera name="endoscope" pos=".067 -.036 .126" xyaxes=".036 .067 0  0 0 1" fovy="51"/>
+    <light type="directional" pos=".1 -.1 .2" dir="-.85 .65 -.6"
+           diffuse=".67 .6 .55" specular=".6 .55 .5" castshadow="false"/>
+    <light type="directional" pos="-.1 -.1 .15" dir=".9 .3 -.15"
+           diffuse=".24 .34 .45" specular=".4 .5 .65" castshadow="false"/>
+    <geom name="support" type="box" pos="0 0 .1565" size=".0018 .006 .001"
+          rgba=".23 .39 .47 1" group="2" contype="0" conaffinity="0"/>
+    <geom name="no_go" type="sphere" pos="0 .010 .110" size=".004"
+          rgba=".96 .16 .26 .42" contype="0" conaffinity="0"/>
+    <geom name="backdrop" type="box" pos="-.035 0 .126" size=".001 .19 .12"
+          rgba=".07 .13 .18 1" contype="0" conaffinity="0"/>
+  </worldbody>
+  <include file="tissue_fast.xml"/>
+</mujoco>
