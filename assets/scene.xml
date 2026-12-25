@@ -11,7 +11,10 @@
   </visual>
   <worldbody>
     <!-- Inverted RCM. Only the robot moves with the trocar. -->
-    <body name="trocar" mocap="true" quat="0 1 0 0">
+    <body name="trocar" quat="0 1 0 0">
+      <!-- Prescribed mount. Large reflected inertia suppresses backdrive. -->
+      <inertial mass="1" pos="0 0 0" diaginertia="1 1 1"/>
+      <joint name="mount_y" type="slide" axis="0 -1 0" armature="10000"/>
       <attach model="classic" prefix="arm/"/>
     </body>
     <camera name="endoscope" pos=".067 -.036 .126" xyaxes=".036 .067 0  0 0 1" fovy="51"/>

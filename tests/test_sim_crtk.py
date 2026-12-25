@@ -116,8 +116,8 @@ def test_scene_and_linkage(mode, vertices):
     assert abs(d.flexvert_xpos[:, 2].max() - env.evaluator.rest_edge[2] - LENGTH) < .0003
     # Only joint equalities (mjEQ_JOINT = 2), all five are pitch mimics.
     assert m.neq == 5 and np.all(m.eq_type == 2)
-    assert np.all(m.eq_obj2id == 1)
-    np.testing.assert_array_equal(m.eq_data[:, 1], RATIOS[m.eq_obj1id - 8])
+    assert np.all(m.eq_obj2id == m.joint("arm/pitch").id)
+    np.testing.assert_array_equal(m.eq_data[:, 1], RATIOS[m.eq_obj1id - m.joint("arm/pitch_2").id])
     total = 0.
     for name, (lo, hi) in MASS_G.items():
         body = m.body(f"arm/PSM1_{name}_link")
@@ -126,7 +126,8 @@ def test_scene_and_linkage(mode, vertices):
         assert np.all(body.inertia > 0)
         assert 2 * body.inertia.max() <= body.inertia.sum()
     assert 1. < total < 2.5
-    assert m.body_mass.sum() - total == pytest.approx(MASS * (vertices - 5) / vertices)
+    strip_mass = m.body_mass.sum() - m.body("trocar").mass[0] - total
+    assert strip_mass == pytest.approx(MASS * (vertices - 5) / vertices)
     for _ in range(4):
         obs = env.step_cartesian_velocity([0., 0., -.001], OPEN)
         assert np.isfinite(obs.ee_pose).all()
@@ -168,8 +169,9 @@ def test_plastic_deformation_then_reset_and_offscreen_render():
 
 def test_friction_reversal_and_raw_effort_residual():
     env = DVRKTissueEnv(seed=0)
-    assert np.all(env.model.dof_frictionloss[:8] > 0.)
-    assert env.model.dof_damping[2] > 2.
+    drives = env.model.jnt_dofadr[env.model.actuator_trnid[:, 0]]
+    assert np.all(env.model.dof_frictionloss[drives] > 0.)
+    assert env.model.joint("arm/insertion").damping[0] > 2.
     transmission = env.disturbance
     velocity = np.array([0, 0, .01, 0, 0, 0, 0, 0])
     for _ in range(200):
@@ -212,7 +214,7 @@ def test_faults_replay_and_restore():
             assert m.flex_friction[0, 0] == (.72 if i < 2 else .2)
             assert obs.visual_edge.occluded == (2 <= i < 4)
             assert obs.visual_edge.confidence == (0. if 2 <= i < 4 else 1.)
-            assert env.data.mocap_pos[0, 1] == pytest.approx(env.faults.drift_m(obs.timestamp))
+            assert env.data.joint("mount_y").qpos[0] == pytest.approx(env.faults.drift_m(obs.timestamp))
             rows.append(np.r_[obs.joint_effort, obs.ee_pose.ravel(), obs.visual_edge.edge_pos_m])
         runs.append(rows)
     np.testing.assert_array_equal(*runs)
@@ -221,7 +223,7 @@ def test_faults_replay_and_restore():
     np.testing.assert_array_equal(m.flex_stiffness, dry[0])
     np.testing.assert_array_equal(m.flex_bending, dry[1])
     np.testing.assert_array_equal(m.flex_yield, dry[2])
-    assert not env.data.mocap_pos.any()
+    assert env.data.joint("mount_y").qpos[0] == env.data.joint("mount_y").qvel[0] == 0.
 
 
 def test_wet_slip_detaches_closed_grasp():

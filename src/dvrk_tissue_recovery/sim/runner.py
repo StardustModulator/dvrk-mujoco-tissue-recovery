@@ -13,7 +13,7 @@ from ..scene import CLOSE, OPEN, START
 from .disturbance import TransmissionDisturbance
 from .evaluator import GroundTruthEvaluator
 from .faults import FaultInjector
-from .kinematics import Kinematics, tool_pose
+from .kinematics import ARM, DRIVEN, JAW_1, JAW_2, MOUNT, Kinematics, tool_pose
 
 
 class DVRKTissueEnv:
@@ -31,6 +31,9 @@ class DVRKTissueEnv:
         self.tissue_mode = tissue_mode
         self.model = m = mj.MjModel.from_xml_path(
             str(SCENE), assets={TISSUE_FAST.name: tissue.read_bytes()})
+        if (m.joint("mount_y").id != MOUNT or
+                not np.array_equal(m.actuator_trnid[:, 0], np.arange(DRIVEN.start, DRIVEN.stop))):
+            raise ValueError("Expected mount slide followed by eight Classic drives")
         self.data = d = mj.MjData(m)
         self.physics_dt = m.opt.timestep
         self._steps = round(control_dt / self.physics_dt)
@@ -43,7 +46,7 @@ class DVRKTissueEnv:
         self._kinematics = Kinematics(m, d)
         self._home = np.array([0., 0., START, 0., 0., 0., OPEN])
         self.arm = CRTKArm(self._kinematics.forward, self._kinematics.inverse,
-                           self._home, m.jnt_range[:6])
+                           self._home, m.jnt_range[ARM])
         self._jaw_gain = m.actuator_gainprm[6:].copy()
         self._jaw_bias = m.actuator_biasprm[6:].copy()
         self._renderer = None
@@ -63,9 +66,9 @@ class DVRKTissueEnv:
         self.arm.enable()
         self.arm.home()
         self._jaw_mode(None)
-        d.qpos[:7] = self._home
-        d.qpos[7] = -OPEN
-        d.ctrl[:] = d.qpos[:8]
+        d.qpos[ARM] = self._home[:6]
+        d.qpos[JAW_1], d.qpos[JAW_2] = OPEN, -OPEN
+        d.ctrl[:] = d.qpos[DRIVEN]
         # Establish the gravity-settled reference with the blades open.
         mj.mj_step(m, d, nstep=round(.08 / self.physics_dt))
         d.time = 0.
@@ -75,7 +78,7 @@ class DVRKTissueEnv:
         if self.evaluator.plastic_max != 0.:
             raise RuntimeError("Nonzero plastic strain after reset")
         self._edge = self.evaluator.rest_edge.copy()
-        self._base_y = d.mocap_pos[0, 1]
+        self._gauge0 = self._edge_gaps()
         return self._observe()
 
     def _jaw_mode(self, torque: float | None) -> None:
@@ -91,7 +94,7 @@ class DVRKTissueEnv:
 
     def step_cartesian_velocity(self, ee_vel_cmd: np.ndarray, jaw_pos_cmd: float
                                 ) -> CRTKObservation:
-        """Integrate a world-frame linear velocity in m/s at fixed orientation."""
+        """Integrate mount-relative velocity in world axes at fixed orientation."""
         velocity = np.asarray(ee_vel_cmd, dtype=float)
         if velocity.shape != (3,) or not np.isfinite(velocity).all():
             raise ValueError("Expected three finite Cartesian velocity components")
@@ -113,7 +116,7 @@ class DVRKTissueEnv:
         self._jaw_mode(torque)
         if torque is None:
             if not was_position:
-                start[6:] = d.qpos[6:8]
+                start[6:] = d.qpos[JAW_1:JAW_2 + 1]
             # Saturate virtual negative closure and wide opening at the verified
             # Gate 0 drive targets. Both hinges remain free to deflect on contact.
             angle = np.clip(self.arm.jaw.setpoint_js()[0][0], CLOSE, OPEN)
@@ -128,7 +131,7 @@ class DVRKTissueEnv:
         for i in range(1, self._steps + 1):
             d.ctrl[:] = start + i * delta
             self.faults.apply(d)
-            d.qfrc_applied[:8] = -self.disturbance.load(d.qvel[:8])
+            d.qfrc_applied[DRIVEN] = -self.disturbance.load(d.qvel[DRIVEN])
             mj.mj_step(m, d)
             self.evaluator.update(closing, self.physics_dt)
         # mj_step integrates qpos after evaluating contacts. Synchronize all
@@ -142,22 +145,27 @@ class DVRKTissueEnv:
             raise FloatingPointError(f"Unstable simulation at t={d.time}, warnings {d.warning.number}")
         return self._observe()
 
+    def _edge_gaps(self):
+        # Five visible pairs of landmarks across the width, one row apart.
+        free = self.evaluator.free
+        return np.linalg.norm(self.data.flexvert_xpos[free + 1]
+                              - self.data.flexvert_xpos[free], axis=1)
+
     def _observe(self) -> CRTKObservation:
         m, d = self.model, self.data
         pose = tool_pose(m, d)
         jac = self._kinematics.jacobian(d, pose)
         base = np.eye(4)
         base[:3, :3] = d.xmat[m.body("trocar").id].reshape(3, 3)
-        base[:3, 3] = d.mocap_pos[0]
-        ee_vel = jac @ d.qvel[:6]
-        ee_vel[1] += (base[1, 3] - self._base_y) / self.dt
-        self._base_y = base[1, 3]
+        base[:3, 3] = d.xpos[m.body("trocar").id]
+        ee_vel = jac @ d.qvel[ARM]
+        ee_vel[1] += d.qvel[MOUNT]
 
         # One conjugate pair for the mirrored hinges: angle = (q1-q2)/2,
         # torque = tau1-tau2. Motor samples are latched for all CRTK getters.
         motor = self.disturbance.sample(d.actuator_force)
-        self.arm._publish(np.r_[d.qpos[:6], (d.qpos[6] - d.qpos[7]) / 2],
-                          np.r_[d.qvel[:6], (d.qvel[6] - d.qvel[7]) / 2],
+        self.arm._publish(np.r_[d.qpos[ARM], (d.qpos[JAW_1] - d.qpos[JAW_2]) / 2],
+                          np.r_[d.qvel[ARM], (d.qvel[JAW_1] - d.qvel[JAW_2]) / 2],
                           np.r_[motor[:6], motor[6] - motor[7]], d.time, pose, base, jac)
         jp, jv, jf, time = self.arm.measured_js()
         jaw, speed, effort, _ = self.arm.jaw.measured_js()
@@ -166,8 +174,10 @@ class DVRKTissueEnv:
         # No contact forces or plastic-state values enter the visual channel.
         rest = self.evaluator.rest_edge
         edge = rest + np.round((self.evaluator.edge_position() - rest) / .00002) * .00002
+        gap_change = np.round((self._edge_gaps() - self._gauge0) / .00002) * .00002
         visual = self.faults.visual(VisualEdgeObservation(
-            time, edge, (edge - self._edge) / self.dt, float(rest[2] - edge[2])))
+            time, edge, (edge - self._edge) / self.dt, float(rest[2] - edge[2]),
+            local_strain=float(np.max(gap_change / self._gauge0))))
         self._edge = edge.copy()
         return CRTKObservation(time, jp, jv, jf, self.arm.measured_cp()[0], ee_vel,
                                float(jaw[0]), float(speed[0]), float(effort[0]), visual,

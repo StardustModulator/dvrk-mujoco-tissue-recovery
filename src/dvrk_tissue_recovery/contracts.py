@@ -50,6 +50,8 @@ class VisualEdgeObservation:
     stretch_m: float  # estimated axial elongation relative to rest edge
     occluded: bool = False
     confidence: float = 1.0
+    # Optical change in spacing of two rows of edge landmarks.
+    local_strain: float | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +106,8 @@ class CBFCommand:
     recovery_action: RecoveryAction
     retry_count: int
     auto_resume_locked: bool
+    # When supervision also probes the policy, record both solver calls.
+    qp_samples: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
