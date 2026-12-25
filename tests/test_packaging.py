@@ -22,20 +22,25 @@ def test_installed_wheel_loads_models(tmp_path):
     # A stray editable install or PYTHONPATH must not mask an incomplete wheel.
     smoke = """
 from importlib.metadata import distribution
+from importlib.resources import files
 from importlib.util import find_spec
 import json
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 import mujoco
+import dvrk_tissue_recovery
 from dvrk_tissue_recovery import DVRKTissueEnv, Specimen, Trial
 from dvrk_tissue_recovery.assets import ASSET_DIR, PSM_CLASSIC, asset_paths
 from dvrk_tissue_recovery.sim import inspect_arm
+from dvrk_tissue_recovery.sim.arm import equality_counts
 
 dist = distribution("dvrk-mujoco-tissue-recovery")
 assert any(f.name == "NOTICE" for f in dist.files)
 assert all("osqp" not in dep.lower() for dep in dist.requires)
-assert ASSET_DIR.is_relative_to(sys.argv[1])
+assert Path(dvrk_tissue_recovery.__file__).resolve().is_relative_to(sys.argv[1])
+assert ASSET_DIR.resolve().is_relative_to(sys.argv[1])
+assert files("dvrk_tissue_recovery.assets") / "scene.xml" == asset_paths()["scene"]
 assert all(path.is_file() for path in asset_paths().values())
 for legacy in ("arm", "scene", "trial", "control.baselines"):
     assert find_spec(f"dvrk_tissue_recovery.{legacy}") is None
@@ -49,6 +54,8 @@ for mode, vertices in (("fast", 70), ("hires", 126)):
     env = DVRKTissueEnv(mode)
     assert env.model.nflexvert == vertices
     assert env.model.nmesh == model.nmesh > 0
+    counts = equality_counts(env.model)
+    assert counts["neq_grasp"] == counts["welds"] == 0
     assert env.step().timestamp > 0.
     env.close()
 """
