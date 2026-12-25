@@ -1,0 +1,170 @@
+<mujoco model="PSM1">
+  <!-- Classic PSM with geometry-estimated nominal inertials. See NOTICE and README.md. -->
+  <compiler angle="radian" meshdir="meshes" />
+  <option timestep="0.0005" integrator="discrete" cone="elliptic" impratio="100" solver="Newton" iterations="40" tolerance="1e-9">
+    <flag speculative="enable" primalnoslip="enable" />
+  </option>
+  <!-- Visual CAD is separate from the active capsule / distal pad envelopes. -->
+  <default>
+    <default class="visual">
+      <geom type="mesh" group="2" contype="0" conaffinity="0" density="0" rgba=".65 .7 .76 1" />
+    </default>
+    <default class="collision">
+      <geom type="capsule" group="3" rgba=".25 .8 .55 .35" density="0" solref=".002 1" />
+    </default>
+    <default class="pad">
+      <geom type="box" size=".00054 .00265 .00082" group="3" density="0" rgba=".95 .56 .1 .5" contype="3" conaffinity="3" friction=".7 .0001 .00001" solref=".001 1" solimp=".99 .999 .0001" />
+    </default>
+  </default>
+  <asset>
+    <mesh name="PSM_base" file="PSM_base.stl" scale="1 1 1" />
+    <mesh name="PSM_yaw" file="PSM_yaw.stl" scale="1 1 1" />
+    <mesh name="PSM_pitch_2" file="PSM_pitch_2.stl" scale="1 1 1" />
+    <mesh name="PSM_pitch_3" file="PSM_pitch_3.stl" scale="1 1 1" />
+    <mesh name="PSM_pitch_4" file="PSM_pitch_4.stl" scale="1 1 1" />
+    <mesh name="PSM_pitch_5" file="PSM_pitch_5.stl" scale="1 1 1" />
+    <mesh name="PSM_insertion" file="PSM_insertion.stl" scale="1 1 1" />
+    <mesh name="PSM_adapter" file="PSM_adapter.stl" scale="1 1 1" />
+    <mesh name="housing_Classic_body" file="housing_Classic_body.stl" scale="1 1 1" />
+    <mesh name="roll_4162_base" file="roll_4162_base.obj" scale="1 1 1" />
+    <mesh name="wrist_pitch_0091" file="wrist_pitch_0091.obj" scale="0.1 0.1 0.1" />
+    <mesh name="wrist_yaw_0091" file="wrist_yaw_0091.obj" scale="1 1 1" />
+    <mesh name="tip_006_1" file="tip_006_1.obj" scale="1 1 1" />
+    <mesh name="tip_006_2" file="tip_006_2.obj" scale="1 1 1" />
+  </asset>
+  <visual>
+    <global offwidth="1280" offheight="960" />
+    <map znear="0.0005" zfar="10" />
+    <quality shadowsize="2048" offsamples="4" />
+  </visual>
+  <worldbody>
+    <body name="PSM1_base_link">
+      <geom class="visual" pos="0.0 -0.4864 0.0" rgba="0.89804 0.91765 0.92941 1" mesh="PSM_base" />
+      <geom class="collision" fromto="0 -0.73 0 0 -0.64 0" size="0.038" />
+    </body>
+    <body name="PSM1_yaw_link" quat="0.499998 0.500002 -0.5 0.5" gravcomp="1">
+      <inertial pos="-0.038721 7.6221e-05 0.528084" quat="0.99983 -5.10285e-05 0.018449 -0.000405275" mass="0.4486733" diaginertia="0.0033946195 0.003118015 0.0014635059" />
+      <joint name="yaw" range="-1.5707 1.5707" armature="0.001" damping="0.05" />
+      <geom class="collision" fromto="-0.05 0 0.43 -0.05 0 0.62" size="0.035" />
+      <geom class="visual" pos="0.0 0.0 0.66645" rgba="0.25 0.32 0.38 1.0" type="cylinder" size="0.0062 0.01635" />
+      <geom class="visual" pos="0.0 0.0 0.3795" rgba="0.25 0.32 0.38 1.0" type="cylinder" size="0.0062 0.0105" />
+      <geom class="visual" pos="0.0 0.0 0.4864" rgba="0.89804 0.91765 0.92941 1" mesh="PSM_yaw" />
+      <body name="PSM1_pitch_link" quat="0.499998 -0.5 -0.5 -0.500002" gravcomp="1">
+        <inertial pos="0 0 0" mass="0.001" diaginertia="4e-08 4e-08 4e-08" />
+        <joint name="pitch" range="-0.7854 0.7854" armature="0.001" damping="0.05" />
+        <body name="PSM1_adaptor_link" pos="0 0.4318 0" quat="0.707107 0.707107 0 0" gravcomp="1">
+          <inertial pos="0.00766497 1.56646e-07 -0.0104718" quat="0.999944 2.871e-05 -0.0105916 6.77245e-06" mass="0.1789452" diaginertia="0.00018742545 0.0001538883 8.56035e-05" />
+          <joint name="insertion" type="slide" range="0 0.24" armature="0.01" damping="2" />
+          <geom class="collision" fromto="-0.01 0 -0.033 -0.01 0 0.024" size="0.022" />
+          <geom class="visual" pos="0.0 0.0 0.041" mesh="housing_Classic_body" quat=".70710678 0 0 .70710678" />
+          <geom class="visual" pos="0.0 0.0 0.0" rgba="1 0.55686 0.058824 1" mesh="PSM_adapter" />
+          <body name="PSM1_roll_link" pos="0 0 0.4162" gravcomp="1">
+            <inertial pos="0 0 -0.186084" mass="0.0313885" diaginertia="0.000374341 0.000374341 2.76385e-07" />
+            <joint name="roll" range="-4.53786 4.53786" armature=".00006" damping=".001" />
+            <geom class="collision" fromto="0 0 -0.371 0 0 -0.003" size="0.0042" />
+            <geom class="visual" pos="0.0 0.0 0.0" mesh="roll_4162_base" />
+            <geom class="visual" pos="0.0 0.0 -0.1918" rgba="0.55 0.55 0.55 1" type="cylinder" size="0.0042 0.1834" />
+            <body name="PSM1_wrist_pitch_link" quat="0.5 -0.5 -0.5 -0.5" gravcomp="1">
+              <inertial pos="0.0042213 -1.255e-05 -3.155e-05" quat="0 0.707107 0 0.707107" mass="0.0015" diaginertia="3.14778e-08 3.133485e-08 1.0051305e-08" />
+              <joint name="wrist_pitch" range="-1.39626 1.39626" armature=".00006" damping=".001" />
+              <geom class="collision" fromto="0.0002 0 0 0.0088 0 0" size="0.0027" />
+              <geom class="visual" pos="0.0295 0.0 0.0" mesh="wrist_pitch_0091" quat=".5 -.5 .5 .5" />
+              <body name="PSM1_wrist_yaw_link" pos="0.0091 0 0" quat="0.5 -0.5 -0.5 -0.5" gravcomp="1">
+                <inertial pos="2.5e-07 0 -5.725e-05" quat="1 0 -6.04949e-06 0" mass="0.0006" diaginertia="1.278534e-08 1.278528e-08 1.207557e-08" />
+                <joint name="wrist_yaw" range="-1.39626 1.39626" armature=".00006" damping=".001" />
+                <geom class="collision" fromto="0 0 -0.002 0 0 0.002" size="0.0006" />
+                <geom class="visual" pos="0.0 0.0 -0.000236" mesh="wrist_yaw_0091" />
+                <body name="PSM1_jaw_1_link" gravcomp="1">
+                  <inertial pos="5e-07 0.0036195 0.000469" quat="0.5 0.5 -0.5 0.5" mass="0.00035" diaginertia="4.92464e-09 4.50814e-09 9.415175e-10" />
+                  <joint name="jaw_1" range="0 .69813" armature=".000002" damping=".00003" solreflimit=".001 1" />
+                  <geom class="visual" pos="0.0 0.0 0.0" rgba=".78 .8 .84 1" mesh="tip_006_1" />
+                  <geom class="pad" name="pad_1" pos="-.00054 .00690 0" />
+                </body>
+                <body name="PSM1_jaw_2_link" gravcomp="1">
+                  <inertial pos="-5e-07 0.0036195 -0.0004945" quat="0.5 0.5 -0.5 0.5" mass="0.00035" diaginertia="4.92464e-09 4.50814e-09 9.415175e-10" />
+                  <joint name="jaw_2" range="-.69813 0" armature=".000002" damping=".00003" solreflimit=".001 1" />
+                  <geom class="visual" pos="0.0 0.0 0.0" rgba=".78 .8 .84 1" mesh="tip_006_2" />
+                  <geom class="pad" name="pad_2" pos=".00054 .00690 0" />
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="PSM1_pitch_2_link" pos="0 0 0.516" quat="0.699649 -0.699649 -0.102427 -0.102427" gravcomp="1">
+        <inertial pos="-0.0112633 -0.0361651 3.41816e-05" quat="-0.0830054 0.702205 0.0836786 0.702151" mass="0.298570295" diaginertia="0.00218687745 0.0020122436 0.00064380315" />
+        <joint name="pitch_2" armature=".0001" damping=".002" />
+        <geom class="collision" fromto="0 0 0 0.175 0 0" size="0.013" />
+        <geom class="visual" pos="0.0 0.0 0.0" rgba="0.85 0.88 0.90 1.0" type="cylinder" size="0.003175 0.07225" />
+        <geom class="visual" pos="0.0 0.0 0.0" rgba="0.25098 0.25098 0.25098 1" mesh="PSM_pitch_2" />
+        <body name="PSM1_pitch_4_link" pos="0.15 0 0" quat="0.597233 0 0 0.802068" gravcomp="1">
+          <inertial pos="0.257601 -0.0101966 -4.37052e-05" quat="0.492771 0.493259 0.506662 0.507116" mass="0.1344135" diaginertia="0.00273674975 0.002705899 9.5952695e-05" />
+          <joint name="pitch_4" armature=".0001" damping=".002" />
+          <geom class="collision" fromto="0.01 0 0.037 0.506 0 0.037" size="0.007" />
+          <geom class="collision" fromto="0.01 0 -0.037 0.506 0 -0.037" size="0.007" />
+          <geom class="visual" pos="0.516 0.0 0.0" rgba="0.85 0.88 0.90 1.0" type="cylinder" size="0.003175 0.0475" />
+          <geom class="visual" pos="0.096 0.0 0.018" rgba="0.85 0.88 0.90 1.0" type="cylinder" size="0.003175 0.0405" />
+          <geom class="visual" pos="0.0 0.0 0.0" rgba="0.85 0.88 0.90 1.0" type="cylinder" size="0.003175 0.0445" />
+          <geom class="visual" pos="0.0 0.0 0.0" rgba="0.25098 0.25098 0.25098 1" mesh="PSM_pitch_4" />
+          <body name="PSM1_insertion_link" pos="0.516 0 0" gravcomp="1">
+            <inertial pos="-0.00193113 -0.135848 1.31122e-07" quat="0.706817 0.706816 -0.0202742 -0.0202597" mass="0.6351991" diaginertia="0.012306994 0.0122743895 0.00048782005" />
+            <site name="cannula_axis" pos="0.043 0 0" zaxis="0 1 0" size=".001" group="4" />
+            <joint name="pitch_6" armature=".0001" damping=".002" />
+            <geom class="collision" fromto="-0.004 -0.365 0 -0.004 0.065 0" size="0.021" />
+            <geom class="visual" pos="0.0 0.0 0.0" rgba="0.64706 0.61961 0.58824 1" mesh="PSM_insertion" />
+          </body>
+        </body>
+        <body name="PSM1_pitch_5_link" pos="0.18366 0.014121 0" quat="0.597233 0 0 0.802068" gravcomp="1">
+          <inertial pos="0.31227 -0.000564907 1.48846e-06" quat="0.500436 0.500436 0.499564 0.499563" mass="0.054356795" diaginertia="0.0010691165 0.00104314575 2.873832e-05" />
+          <joint name="pitch_5" armature=".0001" damping=".002" />
+          <geom class="collision" fromto="0.01 0 0.037 0.506 0 0.037" size="0.007" />
+          <geom class="collision" fromto="0.01 0 -0.037 0.506 0 -0.037" size="0.007" />
+          <geom class="visual" pos="0.516 0.0 0.0" rgba="0.85 0.88 0.90 1.0" type="cylinder" size="0.003175 0.0475" />
+          <geom class="visual" pos="0.0 0.0 0.0" rgba="0.85 0.88 0.90 1.0" type="cylinder" size="0.003175 0.0445" />
+          <geom class="visual" pos="0.0 0.0 0.0" rgba="0.25098 0.25098 0.25098 1" mesh="PSM_pitch_5" />
+        </body>
+      </body>
+      <body name="PSM1_pitch_3_link" pos="0 0 0.42" quat="0.699649 -0.699649 -0.102427 -0.102427" gravcomp="1">
+        <inertial pos="0.096297 0 0.0475551" quat="0.484127 0.515384 0.515384 0.484127" mass="0.0227343035" diaginertia="4.8749675e-05 4.7605925e-05 2.3338295e-06" />
+        <joint name="pitch_3" armature=".0001" damping=".002" />
+        <geom class="collision" fromto="0 0 0.047 0.15 0 0.047" size="0.008" />
+        <geom class="visual" pos="0.0 0.0 0.0" rgba="0.85 0.88 0.90 1.0" type="cylinder" size="0.003175 0.07225" />
+        <geom class="visual" pos="0.0 0.0 0.0" rgba="0.25098 0.25098 0.25098 1" mesh="PSM_pitch_3" />
+      </body>
+    </body>
+  </worldbody>
+  <contact>
+    <exclude body1="PSM1_base_link" body2="PSM1_yaw_link" />
+    <exclude body1="PSM1_yaw_link" body2="PSM1_pitch_2_link" />
+    <exclude body1="PSM1_yaw_link" body2="PSM1_pitch_3_link" />
+    <exclude body1="PSM1_pitch_2_link" body2="PSM1_pitch_4_link" />
+    <exclude body1="PSM1_pitch_2_link" body2="PSM1_pitch_5_link" />
+    <exclude body1="PSM1_pitch_3_link" body2="PSM1_pitch_4_link" />
+    <exclude body1="PSM1_pitch_4_link" body2="PSM1_insertion_link" />
+    <exclude body1="PSM1_pitch_5_link" body2="PSM1_insertion_link" />
+    <exclude body1="PSM1_insertion_link" body2="PSM1_adaptor_link" />
+    <exclude body1="PSM1_adaptor_link" body2="PSM1_roll_link" />
+    <exclude body1="PSM1_roll_link" body2="PSM1_wrist_pitch_link" />
+    <exclude body1="PSM1_wrist_pitch_link" body2="PSM1_wrist_yaw_link" />
+    <exclude body1="PSM1_wrist_yaw_link" body2="PSM1_jaw_1_link" />
+    <exclude body1="PSM1_wrist_yaw_link" body2="PSM1_jaw_2_link" />
+  </contact>
+  <equality>
+    <joint joint1="pitch_2" joint2="pitch" solref=".002 1" solimp=".999 .999 .001" />
+    <joint joint1="pitch_3" joint2="pitch" solref=".002 1" solimp=".999 .999 .001" />
+    <joint joint1="pitch_4" joint2="pitch" polycoef="0 -1 0 0 0" solref=".002 1" solimp=".999 .999 .001" />
+    <joint joint1="pitch_5" joint2="pitch" polycoef="0 -1 0 0 0" solref=".002 1" solimp=".999 .999 .001" />
+    <joint joint1="pitch_6" joint2="pitch" solref=".002 1" solimp=".999 .999 .001" />
+  </equality>
+  <!-- Mirrored targets at the two physical hinges. Both can deflect under load. -->
+  <actuator>
+    <position name="act_yaw" joint="yaw" kp="500" kv="22" forcerange="-3 3" />
+    <position name="act_pitch" joint="pitch" kp="500" kv="20" forcerange="-3 3" />
+    <position name="act_insertion" joint="insertion" kp="5000" kv="60" forcerange="-15 15" />
+    <position name="act_roll" joint="roll" kp="12" kv="0.055" forcerange="-0.12 0.12" />
+    <position name="act_wrist_pitch" joint="wrist_pitch" kp="12" kv="0.055" forcerange="-0.08 0.08" />
+    <position name="act_wrist_yaw" joint="wrist_yaw" kp="12" kv="0.055" forcerange="-0.08 0.08" />
+    <position name="act_jaw_1" joint="jaw_1" kp="0.02" kv="0.00037" forcerange="-0.015 0.015" />
+    <position name="act_jaw_2" joint="jaw_2" kp="0.02" kv="0.00037" forcerange="-0.015 0.015" />
+  </actuator>
+</mujoco>

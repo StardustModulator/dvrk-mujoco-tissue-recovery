@@ -1,0 +1,21 @@
+{
+  "meshes/arms/Classic/PSM/PSM_base.stl": "1fbcdd926f5a987343f2c6ddabf7c93ed581bc077fa70286abb34c5e49f8b3c9",
+  "meshes/arms/Classic/PSM/PSM_yaw.stl": "f4d5addb5ab55849515daae9a9a14a39904aad113cb5a5669c48b13cc3e05087",
+  "meshes/arms/Classic/PSM/PSM_pitch_2.stl": "59d5b899efeb58e053abc19b148f0cb09a0ae63329fb496f0370ac4340e50546",
+  "meshes/arms/Classic/PSM/PSM_pitch_3.stl": "88d3a4676394831cd407c372ebb56051535bdc2b734a0c644a436ad611f68f73",
+  "meshes/arms/Classic/PSM/PSM_pitch_4.stl": "0706b8fdc67b3a819b6766bb6f3fbfb8d9b5e18015ac6c00e170d03c8cc11f32",
+  "meshes/arms/Classic/PSM/PSM_pitch_5.stl": "3b97d9e781699dd196374c45745ade3a4c229cc7c5a331bcf2ad69ddc9664bc8",
+  "meshes/arms/Classic/PSM/PSM_insertion.stl": "2b963e00b50ec48cd58a955f08a192424e0340aa251c5ddba0bb5d9486534c11",
+  "meshes/arms/Classic/PSM/PSM_adapter.stl": "559398a229c8b15e55bed77cca7cb32892a1ab06a9be49299ab6f380f69aca07",
+  "meshes/instruments/roll/4162/roll_4162_base.obj": "5f19c15f39f1d859bd8a66f86d43d66024f4486b48728a9f459012532bf59787",
+  "meshes/instruments/wrist_pitch/0091/wrist_pitch_0091.obj": "a0fbe4dffaa3561b42f1b50019b9fcecab9308298a5592df917bea38b5ac8390",
+  "meshes/instruments/wrist_yaw/0091/wrist_yaw_0091.obj": "9a6b64b0ce58833b0bbfa8be57e577dcece4425781bb0962ce242f8f3105bf8f",
+  "meshes/instruments/tip/006/tip_006_1.obj": "96e08f64608fadb0da4864bd38cd06a56345095ca8316f9e27d514c3031fb44a",
+  "meshes/instruments/tip/006/tip_006_2.obj": "d59c9fdd11131597e42b8fec22f0b297b9f7d4ac2872e374c28984deb3097a2b",
+  "meshes/instruments/housing/Classic/housing_Classic_body.dae": "3de668499c9856f1d01b4e197087521c9f793a0dc51c72c0dc3ec8d2d00f9753",
+  "meshes/instruments/roll/4162/roll_4162_base.mtl": "4c0146987e7df41dafaea9681c83c8a26f38fb5ab326bc144ee1a2238695290d",
+  "meshes/instruments/wrist_pitch/0091/wrist_pitch_0091.mtl": "b8addb95f2fa47cc228b3adfff381c99022173cb7f221db385bba1cee516a206",
+  "meshes/instruments/wrist_yaw/0091/wrist_yaw_0091.mtl": "275a1be6ff76af91d3cb9f0f28784ef732936058d92f38b7538b6106669cd9a6",
+  "meshes/instruments/tip/006/tip_006_1.mtl": "dc0a513839a2e5245ddfc34a6eca7b4fefa01159dfeee053819400c71d53ba9d",
+  "meshes/instruments/tip/006/tip_006_2.mtl": "276980e5ac5b0cc23ef43a5f8322dea1bf4f047115a97e17f74e49b5ce7d5ec1"
+}
