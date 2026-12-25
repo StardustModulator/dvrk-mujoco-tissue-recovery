@@ -1,0 +1,248 @@
+"""Regression checks for the sensorless API and the physical evaluation boundary."""
+import inspect
+from math import radians
+
+import numpy as np
+import pytest
+
+from dvrk_tissue_recovery.assets import asset_paths
+from dvrk_tissue_recovery.contracts import (
+    CRTKArmProtocol, CRTKJawProtocol, CRTKObservation, FaultSpec,
+)
+from dvrk_tissue_recovery.sim import DVRKTissueEnv
+from dvrk_tissue_recovery.arm import MASS_G, RATIOS
+from dvrk_tissue_recovery.scene import CLOSE, LENGTH, MASS, OPEN, START
+
+
+def test_crtk_protocol_and_si_samples():
+    env = DVRKTissueEnv()
+    obs = env.reset()
+    arm, jaw = env.arm, env.arm.jaw
+    assert isinstance(obs, CRTKObservation)
+    assert isinstance(arm, CRTKArmProtocol)
+    assert isinstance(jaw, CRTKJawProtocol)
+    assert obs.timestamp == 0. and obs.oracle_tension_N is None
+    assert arm.enable() and arm.home(timeout=0.)
+    assert arm.operating_state() == "ENABLED"
+    for endpoint, protocol in ((arm, CRTKArmProtocol), (jaw, CRTKJawProtocol)):
+        for name, fn in vars(protocol).items():
+            if name.startswith("_") or not callable(fn):
+                continue
+            actual = inspect.signature(getattr(type(endpoint), name))
+            assert actual.parameters == inspect.signature(fn).parameters
+    assert {name for name in dir(jaw) if not name.startswith("_")} == {
+        "measured_js", "measured_jp", "measured_jf", "setpoint_js", "servo_jp",
+        "move_jp", "servo_jf", "open", "close",
+    }
+
+    obs = env.step()
+    assert obs.timestamp == pytest.approx(env.dt)
+    assert obs.visual_edge.timestamp == obs.timestamp
+    assert obs.joint_pos[2] == pytest.approx(START)
+    assert obs.jaw_pos == pytest.approx(OPEN)
+    assert obs.ee_vel.shape == (6,)
+    for endpoint, n in ((arm, 6), (jaw, 1)):
+        for js in (endpoint.measured_js(), endpoint.setpoint_js()):
+            pos, vel, effort, time = js
+            assert isinstance(time, float) and time == obs.timestamp
+            assert all(a.shape == (n,) and a.dtype == np.float64 for a in (pos, vel, effort))
+        for getter in (endpoint.measured_jp, endpoint.measured_jf):
+            value, time = getter()
+            assert value.shape == (n,) and time == obs.timestamp
+    np.testing.assert_array_equal(arm.measured_jv()[0], obs.joint_vel)
+    np.testing.assert_array_equal(arm.measured_jf()[0], obs.joint_effort)
+    np.testing.assert_array_equal(arm.measured_js()[2], obs.joint_effort)
+    assert jaw.measured_jf()[0][0] == obs.jaw_effort
+    wrench, time = arm.measured_cf()
+    assert wrench.shape == (6,) and np.isfinite(wrench).all() and time == obs.timestamp
+    for getter in (arm.measured_cp, arm.local_measured_cp, arm.setpoint_cp):
+        cp, time = getter()
+        assert cp.shape == (4, 4) and time == obs.timestamp
+        np.testing.assert_allclose(cp[3], [0, 0, 0, 1])
+        np.testing.assert_allclose(cp[:3, :3].T @ cp[:3, :3], np.eye(3), atol=1e-10)
+        assert np.linalg.det(cp[:3, :3]) == pytest.approx(1.)
+    assert obs.ee_pose[2, 3] == pytest.approx(.1204)
+    assert arm.local_measured_cp()[0][2, 3] == pytest.approx(-.1204)
+    obs.joint_pos[:] = 9
+    assert arm.measured_jp()[0][2] == pytest.approx(START)
+
+
+def test_commands_are_applied_by_drives():
+    env = DVRKTissueEnv()
+    arm, jaw = env.arm, env.arm.jaw
+    jaw.close()
+    assert jaw.setpoint_js()[0][0] == pytest.approx(radians(-20))
+    env.step()
+    np.testing.assert_allclose(env.data.ctrl[6:], [CLOSE, -CLOSE])
+    assert CLOSE < jaw.measured_jp()[0][0] < OPEN
+    jaw.open()
+    assert jaw.setpoint_js()[0][0] == pytest.approx(radians(60))
+    env.step()
+    np.testing.assert_allclose(env.data.ctrl[6:], [OPEN, -OPEN])
+    jaw.servo_jf(np.array([-.001]))
+    env.step()
+    assert jaw.setpoint_js()[2][0] == -.001
+    np.testing.assert_allclose(env.data.actuator_force[6:], [-.0005, .0005])
+    jaw.move_jp(np.array([OPEN]))
+    jp = arm.measured_jp()[0]
+    jp[2] -= .001
+    arm.move_jp(jp)
+    np.testing.assert_array_equal(arm.setpoint_js()[0], jp)
+    cp = arm.setpoint_cp()[0]
+    cp[:3, 3] += [.001, -.001, -.001]
+    arm.move_cp(cp)
+    np.testing.assert_allclose(arm.setpoint_cp()[0], cp, atol=1e-8)
+    for _ in range(20):
+        obs = env.step()
+    np.testing.assert_allclose(obs.ee_pose[:3, 3], cp[:3, 3], atol=.00025)
+    with pytest.raises(ValueError):
+        arm.servo_cp(np.zeros((4, 4)))
+    with pytest.raises(ValueError):
+        jaw.servo_jp(np.array([np.nan]))
+
+
+@pytest.mark.parametrize("mode, vertices", [("fast", 105), ("hires", 250)])
+def test_scene_and_linkage(mode, vertices):
+    paths = asset_paths()
+    assert set(paths) == {"scene", "tissue_fast", "tissue_hires", "psm_classic"}
+    assert all(p.is_file() for p in paths.values())
+    env = DVRKTissueEnv(tissue_mode=mode)
+    m, d = env.model, env.data
+    assert m.nflexvert == vertices and m.nflex == 1 and m.ncam == 1
+    assert m.opt.timestep == .0005
+    assert m.nplastic == len(m.flex_elemedge)
+    assert np.count_nonzero(m.flex_vertbodyid == 0) == 5
+    assert np.ptp(m.body_pos[m.flex_vertbodyid[env.evaluator.free], 1]) == pytest.approx(.00308)
+    assert abs(d.flexvert_xpos[:, 2].max() - env.evaluator.rest_edge[2] - LENGTH) < .0003
+    # Only joint equalities (mjEQ_JOINT = 2), all five are pitch mimics.
+    assert m.neq == 5 and np.all(m.eq_type == 2)
+    assert np.all(m.eq_obj2id == 1)
+    np.testing.assert_array_equal(m.eq_data[:, 1], RATIOS[m.eq_obj1id - 8])
+    total = 0.
+    for name, (lo, hi) in MASS_G.items():
+        body = m.body(f"arm/PSM1_{name}_link")
+        total += body.mass[0]
+        assert lo <= body.mass[0] * 1000 <= hi
+        assert np.all(body.inertia > 0)
+        assert 2 * body.inertia.max() <= body.inertia.sum()
+    assert 1. < total < 2.5
+    assert m.body_mass.sum() - total == pytest.approx(MASS * (vertices - 5) / vertices)
+    for _ in range(4):
+        obs = env.step_cartesian_velocity([0., 0., -.001], OPEN)
+        assert np.isfinite(obs.ee_pose).all()
+        for field in (d.qpos, d.qvel, d.qacc, d.flexvert_xpos, d.efc_force):
+            assert np.isfinite(field).all()
+    assert not d.warning.number.any()
+    assert env.evaluator.plastic_max == 0.
+
+
+def _pull(env, stroke, *, release=False):
+    """Ramp the pinch, pull over 500 ms, then hold, optionally release."""
+    samples = []
+    for i in range(125 if release else 86):
+        jaw = CLOSE + (OPEN - CLOSE) * max(0., 1 - i / 15, min(1., (i - 85) / 15))
+        vz = -stroke * np.pi * np.sin(np.pi * (i + .5 - 25) / 50) if 25 <= i < 75 else 0.
+        obs = env.step_cartesian_velocity(np.array([0., 0., vz]), jaw)
+        samples.append((obs.joint_effort[2], env.evaluator.traction_N, obs.visual_edge.stretch_m))
+    return np.array(samples).T
+
+
+def test_plastic_deformation_then_reset_and_offscreen_render():
+    env = DVRKTissueEnv(oracle=True)
+    try:
+        _pull(env, .0165)
+        e = env.evaluator
+        assert e.grasped and e.plastic_yield_violated and e.plastic_max > .01
+        assert env.step().oracle_tension_N == e.traction_N > 0.
+        rgb, field = env.render(width=320, height=240)
+        assert rgb.dtype == np.uint8 and rgb.shape == (240, 320, 3) and rgb.std() > 5
+        assert field.shape == (5, 21) and field.max() == e.plastic_max
+        assert env.reset().timestamp == 0.
+        assert e.plastic_max == e.max_plastic_strain == 0.
+        assert not e.plastic_strain_field().any()
+        assert not e.completed and not e.plastic_yield_violated
+        assert e.force_time_product_Ns == 0.
+    finally:
+        env.close()
+
+
+def test_friction_reversal_and_raw_effort_residual():
+    env = DVRKTissueEnv(seed=0)
+    assert np.all(env.model.dof_frictionloss[:8] > 0.)
+    assert env.model.dof_damping[2] > 2.
+    transmission = env.disturbance
+    velocity = np.array([0, 0, .01, 0, 0, 0, 0, 0])
+    for _ in range(200):
+        transmission.load(velocity)
+    reversing = transmission.load(-velocity)[2]
+    for _ in range(200):
+        steady = transmission.load(-velocity)[2]
+    assert reversing > steady + .4
+    env.reset()
+    raw, force, stretch = _pull(env, .007, release=True)
+    rmse = np.sqrt(np.mean((np.abs(raw) - force)**2))
+    assert .8 < rmse < 2.
+    assert .005 < stretch.max() < .008 and abs(stretch[-1]) < .0005
+    assert .01 < force.max() < .03
+    e = env.evaluator
+    assert e.completed and not e.slip_occurred and not e.nogo_violated
+    assert e.plastic_max == 0.
+    assert e.force_time_product_Ns == pytest.approx(env.dt * force.sum(), rel=.05)
+
+
+def test_faults_replay_and_restore():
+    env = DVRKTissueEnv()
+    m = env.model
+    dry = m.flex_stiffness.copy(), m.flex_bending.copy(), m.flex_yield.copy()
+    spec = FaultSpec(seed=17, wet_slip=True, wet_slip_time_s=.02,
+                     stiffness_yield_shift=True, young_scale=1.2, yield_scale=.75,
+                     trocar_drift=True, visual_occlusion=True, occlusion_start_s=.02,
+                     occlusion_duration_s=.02)
+    runs = []
+    for _ in range(2):
+        env.reset(spec)
+        np.testing.assert_allclose(m.flex_stiffness, 1.2 * dry[0])
+        np.testing.assert_allclose(m.flex_bending, 1.2 * dry[1])
+        np.testing.assert_allclose(m.flex_yield, .75 * dry[2])
+        assert env.faults.drift_m(1.) == pytest.approx(.01)
+        assert env.faults.drift_m(3.) == pytest.approx(-.01)
+        rows = []
+        for i in range(1, 6):
+            obs = env.step()
+            assert m.flex_friction[0, 0] == (.72 if i < 2 else .2)
+            assert obs.visual_edge.occluded == (2 <= i < 4)
+            assert obs.visual_edge.confidence == (0. if 2 <= i < 4 else 1.)
+            assert env.data.mocap_pos[0, 1] == pytest.approx(env.faults.drift_m(obs.timestamp))
+            rows.append(np.r_[obs.joint_effort, obs.ee_pose.ravel(), obs.visual_edge.edge_pos_m])
+        runs.append(rows)
+    np.testing.assert_array_equal(*runs)
+    env.reset(FaultSpec())
+    assert m.flex_friction[0, 0] == .72
+    np.testing.assert_array_equal(m.flex_stiffness, dry[0])
+    np.testing.assert_array_equal(m.flex_bending, dry[1])
+    np.testing.assert_array_equal(m.flex_yield, dry[2])
+    assert not env.data.mocap_pos.any()
+
+
+def test_wet_slip_detaches_closed_grasp():
+    env = DVRKTissueEnv(fault_spec=FaultSpec(wet_slip=True, wet_slip_time_s=.55))
+    _, force, stretch = _pull(env, .007)
+    assert stretch[54] > .003 and force[54] > .005
+    assert force[-1] == 0. and abs(stretch[-1]) < .0005
+    assert env.evaluator.slip_occurred and not env.evaluator.completed
+    assert env.evaluator.plastic_max == 0.
+    assert env.arm.jaw.measured_jp()[0][0] < .06
+
+
+def test_trocar_drift_moves_only_the_arm_into_the_exclusion_sphere():
+    env = DVRKTissueEnv(fault_spec=FaultSpec(trocar_drift=True))
+    e = env.evaluator
+    assert e.clearance_m > 0.
+    for _ in range(75):
+        obs = env.step_cartesian_velocity([0., 0., -.0104], OPEN)
+    tip = obs.ee_pose[:3, 3]
+    assert tip[1] == pytest.approx(env.faults.drift_m(obs.timestamp), abs=2e-6)
+    assert abs(env.arm.local_measured_cp()[0][1, 3]) < 2e-6
+    assert e.clearance_m == pytest.approx(np.linalg.norm(tip - e.nogo_center_m) - e.nogo_radius_m)
+    assert e.nogo_violated and e.min_clearance_m < 0.
+    assert abs(obs.visual_edge.stretch_m) < .0001

@@ -1,0 +1,18 @@
+<mujoco model="Gate 0 tensile strip">
+  <option timestep=".0005" integrator="discrete" cone="elliptic" impratio="100"
+          solver="Newton" iterations="40" tolerance="1e-9">
+    <flag speculative="enable" primalnoslip="enable"/>
+  </option>
+  <worldbody>
+    <!-- 3.08 x 36 x 0.74 mm. Only the superior row is anchored. -->
+    <flexcomp name="tissue" type="grid" dim="2" count="5 21 1" spacing=".00077 .0018 .002"
+              pos="0 0 .1375" quat=".5 .5 .5 .5" mass=".0000820512"
+              radius=".00037" rgba=".88 .305 .26 1">
+      <contact contype="2" conaffinity="2" selfcollide="none" priority="1"
+               friction=".72 .0001 .00001" solimp=".99 .999 .0001" solref=".001 1"/>
+      <elasticity young="30000" poisson=".3" thickness=".00074" damping=".005"
+                  elastic2d="both" yield=".4 0"/>
+      <pin grid="0 20 1 20 2 20 3 20 4 20"/>
+    </flexcomp>
+  </worldbody>
+</mujoco>
