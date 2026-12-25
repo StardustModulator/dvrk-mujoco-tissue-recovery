@@ -1,0 +1,239 @@
+"""Velocity-level robust ISSf-CBF filter for the simulated Cartesian tip."""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from math import inf, isfinite, sqrt
+from time import perf_counter_ns
+from typing import Protocol
+
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
+
+from ..contracts import CBFCommand, CRTKObservation, EstimatorOutput, RecoveryAction, SafetyTier
+
+Vector = NDArray[np.float64]
+_TOL = 1e-12
+# Six box rows, three fixed barrier/slack rows, then one row per fixture.
+_STRAIN, _FORCE, _SLACK, _FIRST_FIXTURE = 6, 7, 8, 9
+
+
+def _vector(value: ArrayLike) -> Vector:
+    v = np.asarray(value, dtype=float)
+    if v.shape != (3,) or not np.isfinite(v).all():
+        raise ValueError("Expected a finite Cartesian vector")
+    return v
+
+
+def _unit(value: ArrayLike) -> Vector:
+    v = _vector(value)
+    length = np.linalg.norm(v)
+    if not 0 < length < inf:
+        raise ValueError("Expected a nonzero direction")
+    return v / length
+
+
+class Fixture(Protocol):
+    def barrier(self, position: Vector) -> tuple[float, Vector]:
+        """Return signed clearance in metres and its outward unit gradient."""
+
+
+class PlaneFixture:
+    """Keep the tip in the half-space unit(normal) · x >= offset_m."""
+
+    def __init__(self, normal: ArrayLike, offset_m: float) -> None:
+        self.normal = _unit(normal)
+        if not isfinite(offset_m):
+            raise ValueError("Invalid plane offset")
+        self.offset_m = offset_m
+
+    def barrier(self, position: Vector) -> tuple[float, Vector]:
+        return float(self.normal @ position - self.offset_m), self.normal
+
+
+class SphereFixture:
+    """Exclude the interior of a sphere."""
+
+    def __init__(self, center: ArrayLike, radius_m: float) -> None:
+        self.center = _vector(center).copy()
+        if not 0 < radius_m < inf:
+            raise ValueError("Invalid radius")
+        self.radius_m = radius_m
+        self._escape = np.array([1., 0., 0.])
+
+    def barrier(self, position: Vector) -> tuple[float, Vector]:
+        r = position - self.center
+        distance = float(np.linalg.norm(r))
+        return distance - self.radius_m, r / distance if distance else self._escape
+
+
+class CylinderFixture(SphereFixture):
+    """Exclude an infinite cylinder through center, parallel to axis."""
+
+    def __init__(self, center: ArrayLike, axis: ArrayLike, radius_m: float) -> None:
+        super().__init__(center, radius_m)
+        self.axis = _unit(axis)
+        basis = np.eye(3)[np.argmin(abs(self.axis))]
+        self._escape = _unit(np.cross(self.axis, basis))
+
+    def barrier(self, position: Vector) -> tuple[float, Vector]:
+        r = position - self.center
+        radial = r - (self.axis @ r) * self.axis
+        distance = float(np.linalg.norm(radial))
+        normal = radial / distance if distance > _TOL else self._escape
+        return distance - self.radius_m, normal
+
+
+def _project(
+    target: Vector, A: Vector, b: Vector, order: tuple[int, ...]
+) -> tuple[Vector, tuple[int, ...]]:
+    """Euclidean projection onto A z <= b by incremental active sets.
+
+    When adding a violated row, the new minimum must lie on its boundary
+    (by convexity). Pin that equality, then re-solve the preceding rows in
+    the remaining tangent space. Each recursion removes one dimension.
+    """
+    def visit(center: Vector, tangent: Vector, end: int, pinned: tuple[int, ...]):
+        z, active = center, pinned
+        for j in range(end):
+            i = order[j]
+            row = A[i]
+            if row @ z <= b[i] + _TOL:
+                continue
+            # Reproject to suppress roundoff for nearly parallel active rows.
+            direction = tangent @ (tangent @ row)
+            norm2 = direction @ direction
+            if len(pinned) == len(target) or norm2 < 1e-24:
+                raise ArithmeticError("Conflicting half-spaces")
+            boundary = center - direction * ((row @ center - b[i]) / norm2)
+            subspace = tangent - np.outer(direction, direction) / norm2
+            z, active = visit(boundary, subspace, j, pinned + (i,))
+        return z, active
+
+    point, active = visit(target, np.eye(len(target)), len(order), ())
+    if not np.isfinite(point).all() or np.any(A @ point > b + 1e-10):
+        raise ArithmeticError("Invalid projection")
+    return point, active
+
+
+class RobustISSfCBFQP:
+    """Filter a policy or admittance velocity using only observations and estimates.
+
+    For unit pull axis a and stiffness K [N/m], the assumed rates are
+    F_dot = K a·u and strain_dot = a·u / rest_length_m. The force row is
+
+        K a·u <= alpha_force h_force - issf_gain ||K a||² + delta.
+
+    The squared Lie derivative term reserves margin for velocity disturbances.
+    Strain and signed fixture distances have independent, hard rate bounds.
+    For the supplied convex distance functions, starting outside a fixture
+    and integrating the command for dt <= 1/alpha_nogo keeps the tip outside.
+
+    Defaults are simulation parameters for a 36 mm strip pulled downwards.
+    Supply K_eff per solve when a changing stiffness estimate is available.
+    """
+
+    def __init__(
+        self, *, pull_axis: ArrayLike = (0., 0., -1.), F_max: float = 0.025,
+        eps_max: float = 0.32, K_eff: float = 2., rest_length_m: float = 0.036,
+        v_max: float = 0.04, w_slack: float = 1e4, issf_gain: float = 1e-4,
+        alpha_force: float = 20., alpha_strain: float = 20., alpha_nogo: float = 20.,
+        fixtures: Sequence[Fixture] = (),
+    ) -> None:
+        if not all(0 < x < inf for x in (F_max, eps_max, rest_length_m, v_max,
+                                          w_slack, alpha_force, alpha_strain, alpha_nogo)):
+            raise ValueError("Limits, weights and barrier rates must be finite and positive")
+        if not (0 <= K_eff < inf and 0 <= issf_gain < inf):
+            raise ValueError("Stiffness and ISSf gain must be finite and nonnegative")
+        self.pull_axis = _unit(pull_axis)
+        self.F_max, self.eps_max, self.K_eff = F_max, eps_max, K_eff
+        self.v_max, self.rest_length_m = v_max, rest_length_m
+        self.alpha_force, self.alpha_strain, self.alpha_nogo = alpha_force, alpha_strain, alpha_nogo
+        self.issf_gain = issf_gain
+        self.fixtures = tuple(fixtures)
+
+        # z = [u, sqrt(2 w_slack) delta] turns the objective into half
+        # the squared distance to [u_nom, 0]. Only force can use slack.
+        self._A = np.zeros((_FIRST_FIXTURE + len(self.fixtures), 4))
+        self._b = np.full(len(self._A), v_max, dtype=float)
+        self._A[:3, :3], self._A[3:6, :3] = np.eye(3), -np.eye(3)
+        self._A[_STRAIN, :3] = self.pull_axis
+        self._A[_FORCE, 3] = -1 / sqrt(2 * w_slack)
+        self._A[_SLACK, 3], self._b[_SLACK] = -1., 0.
+        self._order = tuple(range(len(self._A)))
+
+    def barriers(self, obs: CRTKObservation, est: EstimatorOutput) -> tuple[float, float, float]:
+        """Measure barriers and update the fixture rows. An empty set has +inf clearance."""
+        position = _vector(obs.ee_pose[:3, 3])
+        h_force = self.F_max - (est.tension_hat_N + est.tension_uncertainty_N)
+        h_strain = self.eps_max - est.strain_hat
+        if est.tension_uncertainty_N < 0 or not (isfinite(h_force) and isfinite(h_strain)):
+            raise ValueError("Invalid estimate")
+        h_nogo = inf
+        for i, fixture in enumerate(self.fixtures, _FIRST_FIXTURE):
+            h, normal = fixture.barrier(position)
+            if not isfinite(h):
+                raise ValueError("Invalid clearance")
+            h_nogo = min(h_nogo, h)
+            self._A[i, :3], self._b[i] = -_vector(normal), self.alpha_nogo * h
+        return h_force, h_strain, h_nogo
+
+    def _backoff(self) -> Vector:
+        """Damp the axial retreat to respect all fixtures, or hold if blocked."""
+        u = -0.25 * self.v_max * self.pull_axis
+        scale = 1.
+        for row, bound in zip(self._A[_FIRST_FIXTURE:, :3], self._b[_FIRST_FIXTURE:]):
+            approach = row @ u
+            if bound < 0:
+                # Already inside a fixture. Seek an exit within the velocity box.
+                hard = np.r_[:6, _FIRST_FIXTURE:len(self._A)]
+                return _project(u, self._A[hard, :3], self._b[hard], tuple(range(len(hard))))[0]
+            if approach > bound:
+                scale = min(scale, bound / approach)
+        return u * scale
+
+    def solve(
+        self, obs: CRTKObservation, est: EstimatorOutput, u_nom: ArrayLike,
+        jaw_nom: float, *, K_eff: float | None = None,
+    ) -> CBFCommand:
+        """Return the optimum or an explicitly marked bounded fallback."""
+        start = perf_counter_ns()
+        status, active, slack = "fallback_damped_backoff", True, 0.
+        h_force = h_strain = h_nogo = 0.
+        jaw = obs.jaw_pos if isfinite(obs.jaw_pos) else 0.
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                h_force, h_strain, h_nogo = self.barriers(obs, est)
+                k = self.K_eff if K_eff is None else K_eff
+                if not (0 <= k < inf and isfinite(jaw_nom)):
+                    raise ValueError("Invalid stiffness or jaw command")
+                jaw = jaw_nom
+                target = np.empty(4)
+                target[:3], target[3] = _vector(u_nom), 0.
+                self._b[_STRAIN] = self.alpha_strain * self.rest_length_m * h_strain
+                self._A[_FORCE, :3] = k * self.pull_axis
+                self._b[_FORCE] = self.alpha_force * h_force - self.issf_gain * k**2
+                if not np.isfinite(self._b).all():
+                    raise ArithmeticError("Non-finite barrier rate")
+                try:
+                    z, rows = _project(target, self._A, self._b, self._order)
+                except (ArithmeticError, np.linalg.LinAlgError):
+                    u = self._backoff()
+                else:
+                    # Warm start by enforcing the previous optimum's active rows first.
+                    self._order = rows + tuple(i for i in self._order if i not in rows)
+                    u = np.clip(z[:3], -self.v_max, self.v_max)
+                    active = bool(rows)
+                    status = "optimal"
+                slack = max(0., float(self._A[_FORCE, :3] @ u - self._b[_FORCE]))
+        except (ArithmeticError, ValueError, np.linalg.LinAlgError):
+            # Invalid inputs or even the hard fixtures and box are incompatible.
+            u = np.zeros(3)
+            status, active = "fallback_damped_backoff", True
+
+        return CBFCommand(
+            ee_vel_cmd=u, jaw_pos_cmd=jaw, cbf_active=active, slack_used=slack,
+            qp_status=status, solve_time_ms=(perf_counter_ns() - start) * 1e-6,
+            h_force=h_force, h_strain=h_strain, h_nogo=h_nogo,
+            safety_tier=SafetyTier.NOMINAL, recovery_action=RecoveryAction.TRACK_POLICY,
+            retry_count=0, auto_resume_locked=False,
+        )
