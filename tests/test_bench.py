@@ -16,7 +16,7 @@ from dvrk_tissue_recovery.bench.harness import (
 from dvrk_tissue_recovery.bench.policy import ActionChunkedBC, policy_state, scripted_demos
 from dvrk_tissue_recovery.bench.stats import (
     COLUMNS, bootstrap_ci, clopper_pearson_ci, format_json, format_markdown,
-    paired_wilcoxon_or_mcnemar,
+    holm_bonferroni, paired_tests, paired_wilcoxon_or_mcnemar,
 )
 from dvrk_tissue_recovery.contracts import (
     CBFCommand, CRTKObservation, EpisodeMetrics, EstimatorOutput, FaultSpec, RecoveryAction,
@@ -104,6 +104,19 @@ def test_paired_tests():
     assert paired_wilcoxon_or_mcnemar([0, 1], [0, 1])["pvalue"] == 1
     with pytest.raises(ValueError):
         paired_wilcoxon_or_mcnemar([0], [0, 1])
+    with pytest.raises(ValueError):
+        paired_wilcoxon_or_mcnemar([.2], [1], binary=True)
+    zero = paired_wilcoxon_or_mcnemar([0, 0], [0, 0], binary=False)
+    assert zero["test"] == "wilcoxon" and zero["nonzero_pairs"] == 0 and zero["pvalue"] == 1.
+
+
+def test_holm_step_down_preserves_order_and_monotonicity():
+    # Sorted, uncorrected products are .05, .08, .063, 1.2, .8.
+    assert holm_bonferroni([.021, .01, .8, .6, .02]) == pytest.approx([.08, .05, 1, 1, .08])
+    assert holm_bonferroni([.25, .25, 0.]) == [.5, .5, 0.]
+    for p in ([], [np.nan], [1.1], [-.01]):
+        with pytest.raises(ValueError):
+            holm_bonferroni(p)
 
 
 def test_paired_scenarios():
@@ -247,9 +260,26 @@ def test_five_way_paired_benchmark_and_reports():
     assert base["recovery_pct"]["estimate"] is None and base["median_qp_ms"]["n"] == 0
     assert oracle["escalation_tpr_pct"]["n"] == oracle["escalation_fpr_pct"]["n"] == 50
     assert oracle["escalation_tpr_pct"]["estimate"] == oracle["escalation_fpr_pct"]["estimate"] == 100
+    assert oracle["recoverable_completion_pct"]["n"] == 50
+    assert base["time_to_safe_stop_s"]["n"] == 0
+    assert oracle["time_to_safe_stop_s"]["n"] == 50
+    assert oracle["time_to_safe_stop_s"]["estimate"] == pytest.approx(.1)
     assert all(m["low"] <= m["estimate"] <= m["high"] for m in oracle.values() if m["n"])
     with pytest.raises(ValueError, match="Duplicate"):
         format_json(rows[:1] * 2)
+
+    # Seed IDs repeat across scenarios here. The pair key must include both.
+    pair = [(METHODS[3], METHODS[0])]
+    subset = [e for e in rows[:10] if e.method in pair[0]]
+    tests = paired_tests(reversed(subset), pair)
+    assert tests == paired_tests(subset, pair)
+    escalation = next(t for t in tests if t["metric"] == "rase_escalated")
+    assert escalation["n"] == escalation["a_only"] == 2 and escalation["b_only"] == 0
+    assert escalation["pvalue_holm"] == escalation["pvalue"] == .5
+    with pytest.raises(ValueError, match="Unmatched"):
+        paired_tests(subset[:-1], pair)
+    with pytest.raises(ValueError, match="Duplicate"):
+        paired_tests(subset + subset[:1], pair)
 
 
 def test_rewind_commands_a_return_to_checkpoint():

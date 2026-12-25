@@ -17,12 +17,24 @@ import scipy
 
 from ..contracts import EpisodeMetrics
 from ..sim.scene import build
-from .harness import METHODS, SCENARIOS, SEED_BASE, calibrate_rewind, generate_scenarios, run_case
+from .gate0 import physics_summary
+from .harness import (
+    METHODS, RECOVERABLE, SCENARIOS, SEED_BASE, UNRECOVERABLE,
+    calibrate_rewind, generate_scenarios, run_case,
+)
 from .integration import (
     CONTROL_HZ, DURATION_S, TissueEnvironment, controller_factory, estimator_factory,
 )
 from .policy import ActionChunkedBC, scripted_demos
-from .stats import benchmark_table
+from .release import measure_release
+from .stats import benchmark_table, paired_tests
+
+SENSORLESS, ORACLE = METHODS[-2:]
+COMPARISONS = [(method, baseline) for method in (SENSORLESS, ORACLE)
+               for baseline in METHODS[:3]] + [(SENSORLESS, ORACLE)]
+SINGLE_CHANNELS = ("motor_only", "rgb_only")
+ABLATION_SEEDS = {"fast": 16, "hires": 8}
+COUNTERS = ("qp_solves", "qp_failures", "nan_count")
 
 
 def paired_cases(n, seed, *, tissue_mode="fast"):
@@ -33,27 +45,80 @@ def paired_cases(n, seed, *, tissue_mode="fast"):
             yield case
 
 
+def _configuration(arm):
+    if arm in SINGLE_CHANNELS:
+        return SENSORLESS, arm
+    return arm, "oracle_dv5" if arm == ORACLE else "fused_sensorless"
+
+
 def _episode(job, policy, duration_s, *, sensorless_mode="fused_sensorless"):
-    mesh, scenario, fault, method = job
+    mesh, scenario, fault, arm = job
+    method, channel = _configuration(arm)
+    if arm in SINGLE_CHANNELS:
+        sensorless_mode = channel
     factory = partial(TissueEnvironment, duration_s=duration_s, tissue_mode=mesh)
     return run_case(method, scenario, fault, policy, factory, estimator_factory,
                     controller_factory, sensorless_mode=sensorless_mode)
 
 
-def summarize(cases, episodes):
-    expected = [(scenario, fault.seed, method)
-                for scenario, fault in cases for method in METHODS]
-    if [(e.scenario, e.seed, e.method) for e in episodes] != expected:
+def _matches(e, scenario, fault, arm, *, require_channel=False):
+    method, channel = _configuration(arm)
+    # run_episode accepts arbitrary estimator callbacks. Only run_case knows
+    # their channel, which must be explicit for all four ablation arms.
+    observed = e.extra.get("perception_mode")
+    return ((e.scenario, e.seed, e.method, e.extra["requires_stop"]) ==
+            (scenario, fault.seed, method, fault.requires_stop)
+            and (observed == channel or (observed is None and not require_channel
+                                         and arm in METHODS)))
+
+
+def _validate(cases, episodes, arms, *, require_channel=False):
+    expected = [(scenario, fault, arm) for scenario, fault in cases for arm in arms]
+    if len(episodes) != len(expected) or not all(
+            _matches(e, *job, require_channel=require_channel)
+            for e, job in zip(episodes, expected, strict=True)):
         raise ValueError("Incomplete or misaligned method pairs")
+    for e in episodes:
+        positive = e.scenario in UNRECOVERABLE
+        if (positive != e.extra["requires_stop"]
+                or e.true_positive_escalation != (e.rase_escalated and positive)
+                or e.false_positive_escalation != (e.rase_escalated and not positive)):
+            raise ValueError("Inconsistent RASE ground truth")
+
+
+def _totals(records):
+    records = list(records)
+    return {key: sum(r[key] for r in records) for key in COUNTERS}
+
+
+def summarize(cases, episodes):
+    _validate(cases, episodes, METHODS)
     pooled = [replace(e, scenario="all") for e in episodes]
     return dict(
         paired_seeds=len(cases),
         faults=[dict(scenario=name, **asdict(spec)) for name, spec in cases],
         summary=benchmark_table(pooled),
         by_scenario=benchmark_table(episodes),
+        paired_tests=paired_tests(episodes, COMPARISONS),
         episodes=[asdict(e) for e in episodes],
-        qp_solves=sum(e.extra["qp_solves"] for e in episodes),
-        qp_failures=sum(e.extra["qp_failures"] for e in episodes),
+        **_totals(e.extra for e in episodes),
+    )
+
+
+def summarize_ablations(cases, main, additional):
+    """Use the first complete rounds, reusing the matched fusion and DV5 arms."""
+    seeds = [fault.seed for _, fault in cases]
+    reused = [e for e in main if e.seed in seeds and e.method in (SENSORLESS, ORACLE)]
+    _validate(cases, reused, (SENSORLESS, ORACLE), require_channel=True)
+    _validate(cases, additional, SINGLE_CHANNELS, require_channel=True)
+    pooled = [replace(e, scenario="all", method=e.extra["perception_mode"])
+              for e in [*additional, *reused]]
+    return dict(
+        paired_seeds=len(cases), seeds=seeds,
+        channels={row["method"]: row["metrics"] for row in benchmark_table(pooled)},
+        reused_methods=[SENSORLESS, ORACLE],
+        additional_episodes=[asdict(e) for e in additional],
+        additional_totals=_totals(e.extra for e in additional),
     )
 
 
@@ -69,16 +134,17 @@ def _restore(checkpoint, jobs, results):
             result = EpisodeMetrics(**json.loads(data))
             if count >= len(jobs):
                 raise ValueError("Checkpoint exceeds requested job count")
-            expected_mode, scenario, spec, method = jobs[count]
+            expected_mode, scenario, spec, arm = jobs[count]
             count += 1
-            if (index, mode, result.scenario, result.seed, result.method, result.steps) != (
-                    f"{count}/{len(jobs)}", expected_mode, scenario, spec.seed, method, steps):
+            if ((index, mode, result.steps) != (f"{count}/{len(jobs)}", expected_mode, steps)
+                    or not _matches(result, scenario, spec, arm)
+                    or result.extra.get("nan_count") != 0):
                 raise ValueError(f"Checkpoint mismatch on line {count}")
             results[mode].append(result)
     return count
 
 
-def run_sweep(fast=102, hires=24, seed=1000, workers=8, checkpoint=None):
+def run_sweep(fast=80, hires=24, seed=1000, workers=8, checkpoint=None):
     if min(fast, hires, workers) < 1:
         raise ValueError("Expected positive counts")
     offset = seed - SEED_BASE["fast"] if seed >= SEED_BASE["fast"] else seed
@@ -86,13 +152,18 @@ def run_sweep(fast=102, hires=24, seed=1000, workers=8, checkpoint=None):
              for mode, n in (("fast", fast), ("hires", hires))}
     fast_seeds = {spec.seed for _, spec in cases["fast"]}
     hires_seeds = {spec.seed for _, spec in cases["hires"]}
-    assert fast_seeds.isdisjoint(hires_seeds)
+    disjoint = fast_seeds.isdisjoint(hires_seeds)
+    if len(fast_seeds) != fast or len(hires_seeds) != hires or not disjoint:
+        raise ValueError("Mesh seeds must be unique and disjoint")
     jobs = []
     for i in range(max(fast, hires)):
         for mode, pairs in cases.items():
             if i < len(pairs):
                 name, spec = pairs[i]
                 jobs.extend((mode, name, spec, method) for method in METHODS)
+    for mode, pairs in cases.items():
+        jobs.extend((mode, name, spec, channel)
+                    for name, spec in pairs[:ABLATION_SEEDS[mode]] for channel in SINGLE_CHANNELS)
     policy = ActionChunkedBC().fit(scripted_demos())
     policy.rewind_threshold = calibrate_rewind(policy)
     worker = partial(_episode, policy=policy, duration_s=DURATION_S)
@@ -109,7 +180,7 @@ def run_sweep(fast=102, hires=24, seed=1000, workers=8, checkpoint=None):
                 with checkpoint.open("a") as log:
                     print(f"{i}/{len(jobs)} {job[0]}", json.dumps(asdict(result), allow_nan=False),
                           file=log)
-            if i % len(METHODS) == 0:
+            if i % len(METHODS) == 0 or i == len(jobs):
                 print(f"{i}/{len(jobs)} episodes", file=sys.stderr, flush=True)
 
     report = dict(
@@ -118,18 +189,51 @@ def run_sweep(fast=102, hires=24, seed=1000, workers=8, checkpoint=None):
         first_hires_seed=min(hires_seeds), duration_s=DURATION_S,
         physics_hz=2000, control_hz=CONTROL_HZ, training_seed=0,
         methods=METHODS, scenarios=SCENARIOS, confidence=.95,
+        recoverable=RECOVERABLE, unrecoverable=UNRECOVERABLE, disjoint_seeds=disjoint,
         allocation="Round-robin scenario per seed, disjoint mesh seed blocks",
         intervals="Clopper-Pearson percentages, percentile bootstrap continuous metrics",
         bootstrap_samples=2000, bootstrap_seed=0,
+        counter_scope="Mesh counts cover the five main methods. Benchmark totals add unique "
+                      "single-channel runs. Overall totals also include both releases and steering.",
+        inference=dict(
+            pairing="Same scenario and seed within mesh",
+            tests="Two-sided exact McNemar for completion and Tier 2, Wilcoxon signed-rank "
+                  "with zero differences omitted for continuous outcomes",
+            correction="Holm-Bonferroni across seven method comparisons per endpoint per mesh",
+            alpha=.05, mean_difference="A minus B, percentage points for binary endpoints",
+            timing="From scheduled fault onset (reset for overload) to first Tier 2 latch "
+                   "and first frozen release command respectively, conditional on observed "
+                   "true-positive events. Misses remain in the sensitivity denominator.",
+        ),
     )
-    for mode in cases:
-        report[mode] = summarize(cases[mode], results[mode])
+    for mode, pairs in cases.items():
+        n_main = len(pairs) * len(METHODS)
+        main, additional = results[mode][:n_main], results[mode][n_main:]
+        report[mode] = summarize(pairs, main)
+        report[mode]["perception_ablations"] = summarize_ablations(
+            pairs[:ABLATION_SEEDS[mode]], main, additional)
         report[mode]["vertices"] = build(tissue_mode=mode).nflexvert
+    report["benchmark_totals"] = dict(
+        main_episodes=sum(len(pairs) * len(METHODS) for pairs in cases.values()),
+        unique_episodes=len(jobs),
+        **_totals(e.extra for group in results.values() for e in group))
+    release = report["safe_release"] = measure_release(policy)
+    gate = report["gate0_v2"] = physics_summary()
+    report.update(_totals([report["benchmark_totals"], release["immediate"],
+                           release["two_phase"], gate]))
+    if report["qp_failures"] or report["nan_count"]:
+        raise RuntimeError(f"Invalid sweep: {report['qp_failures']} QP failures, "
+                           f"{report['nan_count']} NaNs")
     return report
 
 
 def summary_markdown(report):
     """Compact aggregate tables for documentation. Full intervals stay in JSON."""
+    def interval(metric):
+        if not metric["n"]:
+            return "—"
+        return "{estimate:.2f} [{low:.2f}, {high:.2f}]".format(**metric)
+
     lines = []
     for mode in ("fast", "hires"):
         section = report[mode]
@@ -137,37 +241,52 @@ def summary_markdown(report):
         lines.extend([
             f"### {mode.capitalize()}{mesh} · {section['paired_seeds']} paired seeds",
             "",
-            "| Method | Completed | Completion % [95% CI] | Yield | No-go | Recovered / slips "
-            "| Stops | Peak N | FTP N·s | Raw RMSE N | Force RMSE N | QP ms |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "Completion and Tier 2 rates are percentages with 95% Clopper-Pearson intervals. "
+            "Stop time uses a 95% bootstrap interval.",
+            "",
+            "| Method | Completed | Completion | Recoverable | Tier 2 TPR | Tier 2 FPR "
+            "| Safe stop (s) |",
+            "|---|---:|---:|---:|---:|---:|---:|",
         ])
         for row in section["summary"]:
             method = row["method"]
             metrics = row["metrics"]
-            episodes = [e for e in section["episodes"] if e["method"] == method]
-
-            def count(key):
-                return sum(e[key] for e in episodes)
-
             rate = metrics["completion_pct"]
             cells = [
-                f"`{method}`", str(count("completed")),
-                "{estimate:.2f} [{low:.2f}, {high:.2f}]".format(**rate),
-                str(count("plastic_yield_violated")), str(count("nogo_violated")),
-                f"{count('recovered')} / {count('slip_occurred')}", str(count("rase_escalated")),
+                f"`{method}`", f"{rate['k']}/{rate['n']}", interval(rate),
+                interval(metrics["recoverable_completion_pct"]),
+                interval(metrics["escalation_tpr_pct"]), interval(metrics["escalation_fpr_pct"]),
+                interval(metrics["time_to_safe_stop_s"]),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.extend([
+            "",
+            "| Method | Yield | No-go | Recovered / slips | Stops | Peak N | FTP N·s "
+            "| Raw RMSE N | Force RMSE N | QP ms |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for row in section["summary"]:
+            m = row["metrics"]
+            cells = [
+                f"`{row['method']}`", str(m["plastic_yield_pct"]["k"]), str(m["nogo_pct"]["k"]),
+                f"{m['recovery_pct'].get('k', 0)} / {m['slip_pct']['k']}", str(m["rase_pct"]["k"]),
             ]
             for key in ("peak_traction_N", "force_time_product_Ns", "raw_effort_rmse_N",
                         "force_rmse_N", "median_qp_ms"):
-                value = metrics[key]["estimate"]
+                value = m[key]["estimate"]
                 cells.append("—" if value is None else f"{value:.6f}")
             lines.append("| " + " | ".join(cells) + " |")
         lines.append("")
+    lines.append(f"Two-phase release reduced peak recoil by "
+                 f"{report['safe_release']['recoil_reduction_pct']:.2f}% in one matched trial.")
+    lines.append(f"All runs including release and steering used {report['qp_solves']} QP solves "
+                 f"with {report['qp_failures']} failures and {report['nan_count']} NaNs.")
     return "\n".join(lines)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fast", type=int, default=102)
+    parser.add_argument("--fast", type=int, default=80)
     parser.add_argument("--hires", type=int, default=24)
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--workers", type=int, default=8)

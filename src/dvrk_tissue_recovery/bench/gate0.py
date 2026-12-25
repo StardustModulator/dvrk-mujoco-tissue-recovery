@@ -10,7 +10,7 @@ from .. import frames
 from ..contracts import RegimeEstimate, SafetyTier
 from ..sim.arm import require
 from ..sim.scene import CLOSE, DX, LENGTH, NX, NY, OPEN, THICKNESS, Specimen
-from ..sim.trial import ELASTIC_STROKE, Trial
+from ..sim.trial import ELASTIC_STROKE, MODES, Trial
 from .demo import Telemetry, render_split_screen_video, tissue_perimeter
 
 
@@ -28,6 +28,7 @@ def check_steering(render=False, *, root=Path(".")):
             obs = env.reset(seed=0)
             max_offset = 0.
             trace = []
+            solves = []
             # Ramp closure, dwell, pull at 16.5 mm/s for 800 ms, then hold.
             for i in range(130):
                 angle = OPEN + (CLOSE - OPEN)*min(1., (i+1)/15)
@@ -35,6 +36,7 @@ def check_steering(render=False, *, root=Path(".")):
                 velocity = np.array([0., 0., vz])
                 if method == "cbf":
                     cmd = controller(obs, estimator.update(obs), np.r_[velocity, angle])
+                    solves.extend(cmd.qp_samples or [(cmd.qp_status, cmd.solve_time_ms)])
                     require(cmd.qp_status == "optimal", "Steering QP failed")
                     velocity, angle = cmd.ee_vel_cmd, cmd.jaw_pos_cmd
                 obs = env.step_cartesian_velocity(velocity, angle)
@@ -46,6 +48,7 @@ def check_steering(render=False, *, root=Path(".")):
                     f"{method} pull failed {e.metrics()}")
             results[method] = dict(min_clearance_mm=1000*e.min_clearance_m, max_offset_mm=1000*max_offset,
                                    stretch_mm=1000*e.stretch_m, traction_N=e.traction_N,
+                                   qp_solves=len(solves), qp_failures=sum(s != "optimal" for s, _ in solves),
                                    clearance_mm_100hz=trace)
         require(results["straight"]["min_clearance_mm"] <= 0 < results["cbf"]["min_clearance_mm"],
                 "Expected only the straight pull to enter the vessel")
@@ -54,6 +57,34 @@ def check_steering(render=False, *, root=Path(".")):
         return results
     finally:
         env.close()
+
+
+def physics_summary():
+    """Rerun Gate 0 v2 nominal contact trials on both meshes and fast steering."""
+    meshes = {}
+    for mesh in ("fast", "hires"):
+        trials = meshes[mesh] = {}
+        for mode in MODES:
+            trial = Trial(Specimen(), mode, tissue_mode=mesh)
+            result = trial.run()
+            require(result["passed"], f"Gate 0 {mesh} {mode} failed {result['checks']}")
+            trials[mode] = dict(
+                peak_traction_N=result["peak_traction_N"], hold_traction_N=result["hold_traction_N"],
+                jaw_pinch_N=result["samples"]["pinch"]["normal_N"],
+                plastic_strain_max=result["plastic_max"], steps=result["steps"],
+                nan_or_inf=result["nan_or_inf"], warnings=result["warnings"],
+                neq_grasp=result["equalities"]["neq_grasp"], welds=result["equalities"]["welds"])
+    steering = check_steering()
+    rows = [row for mesh in meshes.values() for row in mesh.values()]
+    return dict(
+        gate_version=2, nominal=meshes,
+        min_vessel_clearance_mm={k: v["min_clearance_mm"] for k, v in steering.items()},
+        neq_grasp=max(r["neq_grasp"] for r in rows), welds=max(r["welds"] for r in rows),
+        nan_count=sum(r["nan_or_inf"] for r in rows) +
+                  sum(int(np.isnan(v["clearance_mm_100hz"]).sum()) for v in steering.values()),
+        warning_count=sum(r["warnings"] for r in rows),
+        qp_solves=sum(v["qp_solves"] for v in steering.values()),
+        qp_failures=sum(v["qp_failures"] for v in steering.values()))
 
 
 class _Replay(Trial):

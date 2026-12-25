@@ -238,6 +238,9 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         rewind = RewindIL(policy.rewind_threshold)
     started = perf_counter()
     sample = env.reset()
+    start_s = sample.obs.timestamp
+    timing = {}
+    nan_count = 0
     peak = max_plastic = product = squared_error = raw_squared = 0.
     qp_failures = interventions = retries = covered = 0
     force_ticks = nogo_ticks = 0
@@ -248,6 +251,14 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
     steps = 0
     while True:
         force = float(sample.traction_N)
+        obs = sample.obs
+        nan_count += sum(int(np.isnan(x).sum()) for x in (
+            obs.joint_pos, obs.joint_vel, obs.joint_effort, obs.ee_pose, obs.ee_vel,
+            obs.visual_edge.edge_pos_m, obs.visual_edge.edge_vel_mps,
+            [obs.timestamp, force, sample.plastic_strain, obs.jaw_pos, obs.jaw_vel, obs.jaw_effort,
+             obs.visual_edge.stretch_m, obs.visual_edge.confidence]))
+        if nan_count:
+            raise FloatingPointError("NaN in observation or ground truth")
         if not np.isfinite([sample.obs.timestamp, force, sample.plastic_strain]).all() or force < 0:
             raise ValueError("Invalid ground truth or timestamp")
         peak = max(peak, force)
@@ -295,6 +306,11 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
             if escalated and cmd.safety_tier != SafetyTier.TIER2_RASE_STOP:
                 raise ValueError("Controller resumed after a latched stop")
             escalated = cmd.safety_tier == SafetyTier.TIER2_RASE_STOP
+            if escalated:
+                timing.setdefault("rase_latch_s", obs.timestamp - start_s)
+                # Unloading can continue under the QP after the initial latch.
+                if cmd.qp_status == "rase_stop" and not np.any(velocity):
+                    timing.setdefault("safe_freeze_s", obs.timestamp - start_s)
             if not np.isfinite([cmd.solve_time_ms, cmd.h_force, cmd.h_strain,
                                 cmd.h_nogo, cmd.slack_used]).all():
                 raise ValueError("Non-finite QP telemetry")
@@ -331,6 +347,16 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
                      and not escalated and not requires_stop
                      and not nogo and max_plastic <= yield_threshold)
     recovered = completed and slipped and bool(sample.recovered)
+    if escalated and requires_stop:
+        # Scheduled injection times are used only for retrospective scoring.
+        # The overload is a material change present from reset.
+        onset = (fault.occlusion_start_s if fault.visual_occlusion else
+                 fault.wet_slip_time_s if fault.wet_slip else 0.)
+        timing["fault_onset_s"] = onset
+        if timing["rase_latch_s"] >= onset:
+            timing["time_to_escalation_s"] = timing["rase_latch_s"] - onset
+            if "safe_freeze_s" in timing:
+                timing["time_to_safe_stop_s"] = timing["safe_freeze_s"] - onset
     return EpisodeMetrics(
         method=method, seed=fault.seed, scenario=scenario, completed=completed,
         plastic_yield_violated=max_plastic > yield_threshold, max_plastic_strain=max_plastic,
@@ -340,7 +366,7 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         false_positive_escalation=escalated and not requires_stop, steps=steps,
         wall_time_s=perf_counter() - started, median_qp_ms=float(np.median(qp_times)) if qp_times else 0.,
         force_rmse_N=float(np.sqrt(squared_error / (steps + 1))),
-        extra=dict(requires_stop=requires_stop, qp_solves=len(qp_times),
+        extra=dict(**timing, nan_count=nan_count, requires_stop=requires_stop, qp_solves=len(qp_times),
                    qp_failures=qp_failures, interventions=interventions, retries=retries,
                    force_barrier_active=force_ticks, nogo_barrier_active=nogo_ticks,
                    mean_force_uncertainty_N=uncertainty / (steps + 1),
