@@ -5,7 +5,8 @@ In MuJoCo 4.2.0, the controller uses a simulated Classic dVRK PSM to pull back a
 ## v4.0 single-shot held-out test results
 
 The [test report](results/benchmark_results_test.json) was produced from a clean checkout of **`v4.0-frozen` / `e347493`** (`git_dirty: false`).
-`git diff v4.0-frozen -- src/ tests/` is empty, so no source or test changed between the freeze and this report.
+`git diff v4.0-frozen 2af413a -- src/ tests/` is empty, so no source or test changed between the freeze and the commit that saved this report.
+The later disclosure commit changes only `README.md`, the figure-rendering script `src/dvrk_tissue_recovery/bench/figures.py` and `demo/benchmark_summary.png`. It does not change the report, and it does not rerun the benchmark.
 The benchmark cycles through eight scenarios, assigns one per seed and runs all nine methods on it.
 **Fast** used n=160 seeds **3000–3159** and **hires** used n=80 seeds **7000–7079**.
 These ranges are disjoint from the development seeds (fast 1000–1079, hires 5000–5023).
@@ -14,12 +15,13 @@ Run provenance: the sweep started with 8 workers. At 1792 of 2208 episodes the k
 It was resumed from the same checkpoint with 4 workers and finished at 13:38 IST. The checkpoint validates a contiguous, correctly paired prefix, and all 2208 checkpoint rows match the saved report exactly.
 The report therefore records `workers: 4`. Worker count does not enter the simulation.
 
-The summary figure labels this run `TEST SPLIT`. The figure code only prints a frozen-tag label for the v3.0 frozen commit, and `src/` was left unchanged.
+The summary figure now labels this run `FROZEN TEST SPLIT (v4.0-frozen, e347493)`. The figure code previously printed that badge only for the v3.0 frozen commit.
 
 ### What changed since v3
 
 - **Policy audit.** `bc_cbf_recovery` runs the BC network under the same supervisor as `sensorless_cbf_recovery`. Only it, `unconstrained_bc` and `raw_bc_cbf` use learned actions.
 - **Physical slip.** Wet contact drops friction to 0.090–0.105 and catastrophic slips to 0.005–0.020. A slip is over 1 mm of material travel against the pads during a commanded pinch. Recovery opens, recenters, takes a deeper bite and regulates displacement from that bite. A failed retry latches a protective stop.
+- **Regrasp is not the same for every method.** The staged recoil-clearance regrasp (5.5 mm clearance, then a 2 mm deeper bite) is used by `sensorless_cbf_recovery`, `bc_cbf_recovery` and `dv5_wrist_ft_cbf` (`staged_regrasp=True`). `strip_rules_only` runs with `staged_regrasp=False`, the old direct regrasp (1.4 mm bite, no clearance). `simple_backoff_stop` and `reactive_admittance` keep the old reactive regrasp (1.4 mm depth, no clearance).
 - **Fair stop comparison.** `simple_backoff_stop` adds the shared 0.70 s blackout timer and latched unload and release to `reactive_admittance`, and stops if its single regrasp fails.
 - **Blackouts.** Transient occlusions last 0.30–0.70 s and prolonged blackouts 0.70–1.35 s, drawn uniformly.
 
@@ -55,6 +57,18 @@ Overall completion counts protective stops as incomplete. Recoverable completion
 
 Tier-2 true positives use the 40 fast and 20 hires episodes that require a stop (`prolonged_blackout` and `catastrophic_slip`). False positives use the other 120 fast and 60 hires episodes.
 Every false positive from `strip_rules_only` (15 fast, 4 hires) and `simple_backoff_stop` (20 fast, 8 hires) happened on `wet_slip`: these controllers stopped instead of regrasping.
+
+### Comparator regrasp
+
+`strip_rules_only` and `simple_backoff_stop` did not use the staged regrasp. In [`bench/integration.py`](src/dvrk_tissue_recovery/bench/integration.py), `strip_rules_only` is built with `staged_regrasp=False`, while `sensorless_cbf_recovery`, `bc_cbf_recovery` and `dv5_wrist_ft_cbf` use the default `staged_regrasp=True`. `simple_backoff_stop` and `reactive_admittance` use the old reactive regrasp: a 1.4 mm bite and no clearance.
+
+The staged maneuver lets the flap recoil while the jaws stay clear by 5.5 mm, then takes a 2 mm deeper bite. The old direct regrasp returns to a 1.4 mm bite with no clearance.
+
+On `wet_slip`, friction is μ ∈ [0.090, 0.105]. Pooled wet-slip recovery is 30/30 for `sensorless_cbf_recovery`, `bc_cbf_recovery` and `dv5_wrist_ft_cbf`, and 2/30 for `strip_rules_only`, `reactive_admittance` and `simple_backoff_stop`.
+
+The pooled completion difference is +12.50 points vs `simple_backoff_stop` (124/240, Holm-adjusted p = 6.1e-8) and +11.67 points vs `strip_rules_only` (126/240, Holm-adjusted p = 3.7e-8). `bc_cbf_recovery`, which uses the same staged regrasp, ties `sensorless_cbf_recovery` (153/240 vs 154/240, p = 1.0).
+
+This held-out comparison is therefore **staged recoil-clearance regrasp vs direct regrasp under low-friction slips (μ ∈ [0.090, 0.105])**. It does not show that sensorless estimation or the CBF alone produced the +12.50 point difference. FIG. 01 marks the direct-regrasp methods with *.
 
 ### Physical slip recovery
 
@@ -148,6 +162,8 @@ Means across episodes. The adaptive RMSE is the active estimator, including the 
 
 On the paired perception subset, RGB only had lower force RMSE than sensorless fusion (0.04 N vs 0.28 N fast, n=16; 0.02 N vs 0.23 N hires, n=8), but completed only 4/16 fast and 0/8 hires trials, against 10/16 and 5/8 for fusion. Motor only completed 8/16 and 4/8.
 
+RGB only skips the RLS stiffness updates and multiplies the visible stretch by the fixed 155 N/m prior, which matches the nominal flap. That is why its force RMSE is lower (0.04 N fast, 0.02 N hires) while it is not a better controller: it completed 4/16 fast and 0/8 hires trials, and on hires its peak traction was 0.080 N. On vision dropout, RGB only reports 0 N.
+
 ![Overall completion with Wilson intervals, tissue loads, Tier-2 stop rates and force errors on the v4 held-out test split](demo/benchmark_summary.png)
 
 ## What breaks / Limitations
@@ -159,6 +175,9 @@ On the paired perception subset, RGB only had lower force RMSE than sensorless f
 - **Blackout handling is not better than a simple timer.** `simple_backoff_stop` matched the sensorless controller in every blackout bin.
 - **One nominal failure.** On fast seed 3112, `sensorless_cbf_recovery` and four other methods ended without a terminal hold and without a yield, no-go or stop.
 - **Force estimation remains imperfect.** Sensorless fusion RMSE was 0.269 N fast and 0.264 N hires, against 0.010 N for the oracle.
+- **The slip comparison is not matched on the regrasp.** `strip_rules_only` and `simple_backoff_stop` used the old direct regrasp, while `sensorless_cbf_recovery` used the staged recoil-clearance regrasp. The wet-slip gap (30/30 vs 2/30) is a comparison of those two regrasps under μ ∈ [0.090, 0.105].
+- **The nominal friction model is shared.** The observer in `perception/observer.py` uses the same nominal seal-drag curve template as the plant in `sim/disturbance.py`. The plant randomizes the scale of that curve, but the functional form is shared. This is not an independent friction model.
+- **The demo clip is from v3.** The MP4 was recorded on v3, with the demo slip set to μ = 0.14. It is not a v4 held-out trial, where wet-slip friction is μ ∈ [0.090, 0.105].
 - **The study is simulation only.** There is no hardware validation or JHU endorsement, and no clinical or regulatory claim is made.
 
 ## v4.0 Stage 1 · development only
@@ -176,7 +195,7 @@ The v3 protocol used seven methods, fast seeds 2000–2159 and hires seeds 6000�
 
 [![Two sensorless trials with synchronized camera views and traction traces](demo/demo_preview.png)](demo/dvrk_tissue_recovery_demo.mp4)
 
-[Watch the MP4](demo/dvrk_tissue_recovery_demo.mp4). It shows illustrative trials separate from the test split.
+[Watch the MP4](demo/dvrk_tissue_recovery_demo.mp4). It shows illustrative trials separate from the test split. The clip was recorded on v3, with the demo slip set to μ = 0.14.
 
 1. The [task reference](src/dvrk_tissue_recovery/bench/harness.py) commands a pinch and requests a pull once contact is detected.
 2. The [estimator](src/dvrk_tissue_recovery/perception/estimator.py) combines motor effort and visible flap motion. Only the oracle receives a simulated force sensor signal.
