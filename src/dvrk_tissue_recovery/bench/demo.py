@@ -19,7 +19,7 @@ WIDTH, HEIGHT = 1280, 720  # independent single-camera API
 MOVIE_SIZE = 1440, 810
 DEFAULT_VIDEO = Path("demo/dvrk_tissue_recovery_demo.mp4")
 TIERS = {
-    SafetyTier.NOMINAL: ("RASE  /  NOMINAL", GREEN, "shield"),
+    SafetyTier.NOMINAL: ("TIER-0  /  NOMINAL", GREEN, "shield"),
     SafetyTier.TIER1_RECOVERY: ("RASE  /  TIER 1", GOLD, "alert"),
     SafetyTier.TIER2_RASE_STOP: ("RASE  /  TIER 2", RUST, "lock"),
 }

@@ -87,6 +87,8 @@ The Tier-2 endpoint counts every latched stop, including false positives.
 - **The fixed 0.50 mm vessel margin fails under larger shifts.** When the true vessel shifts 0.60–1.40 mm, every controller enters the no-go zone in 95.0–100.0% of trials.
 - **Friction limits force estimation.** Unmodeled transmission and seal friction in the simulated plant leave the fixed nominal observer at 0.58 N RMSE on fast and 0.57 N on hires.
   Online bias adaptation with camera fusion reduces this to 0.26 N and 0.23 N, still well above the 0.01 N wrist F/T oracle. This comparison measures the combined effect of adaptation and fusion.
+  On the paired subset in FIG. 04, RGB only beats sensorless fusion on force RMSE (0.19 N vs 0.30 N fast, n=16; 0.18 N vs 0.21 N hires, n=8), because RGB only does not refit stiffness and keeps the fixed 155 N/m prior, while fusion mixes in motor estimates that unmodeled friction corrupts on clean visible frames.
+  Motor effort still carries the estimate when vision drops: on those paired seeds, RGB only rises to 0.39 N on both meshes under transient occlusion and to 0.45 N fast / 0.43 N hires in prolonged blackout, while sensorless fusion stays at 0.29 N / 0.30 N and 0.25 N / 0.25 N.
 - **Removing the neural net barely changes completion.** `strip_rules_only` bypasses the MLP and retains the shield, CBF-QP and supervisor.
   Its completion rates (59.4% fast, 61.2% hires) tie `sensorless_cbf_recovery` (60.0%, 61.2%) in the paired tests (p = 1.0 on both meshes).
   The results support attributing the gains to the deterministic controller, though the tests cannot establish exact equivalence.
