@@ -278,12 +278,13 @@ class RecursiveLeastSquares:
         predicted = self.P / self.forgetting_factor
         innovation = force_N - self.K_hat * stretch_m
         # A sustained same-sign error indicates a material change. Reopen
-        # the covariance in stiffness units, without knowing the new scale.
+        # the covariance by the full unresolved secant error in stiffness
+        # units. The measurement variance already damps the resulting gain.
         self._innovations.append(innovation)
         self.mismatch_N = abs(sum(self._innovations)) / self._innovations.maxlen
         if (len(self._innovations) == self._innovations.maxlen and self.mismatch_N > .50
                 and all(error * innovation > 0 for error in self._innovations)):
-            predicted = max(predicted, (.6 * self.mismatch_N / stretch_m)**2)
+            predicted = max(predicted, (self.mismatch_N / stretch_m)**2)
             self._innovations.clear()
         gain = predicted * stretch_m / (variance_N2 + predicted * stretch_m**2)
         self.K_hat = max(1., self.K_hat + gain * innovation)

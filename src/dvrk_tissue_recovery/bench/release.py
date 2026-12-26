@@ -90,6 +90,6 @@ def measure_release(policy):
     safe = _trial(policy, fault, two_phase=True)
     require(abs(immediate["preload_N"] - safe["preload_N"]) < 1e-8, "Mismatched preload")
     ratio = safe["peak_recoil_m_per_s"] / immediate["peak_recoil_m_per_s"]
-    return dict(mesh="fast", preload_method="cbf_no_recovery", seed=fault.seed, young_scale=fault.young_scale,
+    return dict(mesh="fast", preload_method="BC with strip controller, recovery disabled", seed=fault.seed, young_scale=fault.young_scale,
                 physics_hz=2000, loading_s=1.2, window_s=.8,
                 immediate=immediate, two_phase=safe, recoil_reduction_pct=100 * (1 - ratio))

@@ -1,15 +1,32 @@
 # dVRK tissue recovery
 
 In MuJoCo 4.2.0, the controller uses a simulated Classic dVRK PSM to pull back an elasto-plastic flap, regrip after a slip and release tension if the camera stays dark.
-`StripController` is a deterministic safety shield over a small behavior-cloning (BC) MLP.
-The ablations trace the recovery and safety gains to the shield, the CBF-QP and the two-tier safety supervisor (local recovery + latched protective stop), with no detectable gain from the neural net.
 
-## Frozen Single-Shot Held-Out Test Results
+## v4.0 Stage 1 · development only
+
+The primary controller, `sensorless_cbf_recovery`, uses a scripted pinch and pull, an RGB and motor estimator with online stiffness estimation, a CBF-QP and a two-tier supervisor.
+The [dev results](results/benchmark_results_dev.json) cover 80 fast seeds (1000–1079) and 24 hires seeds (5000–5023), one scenario per seed.
+Calibration used these same seeds. The v4 held-out ranges (3000–3159 and 7000–7079) remain reserved.
+
+- **Policy audit.** `bc_cbf_recovery` replaces the scripted reference with the BC network under the same supervisor. Only this comparator, `unconstrained_bc` and `raw_bc_cbf` use learned actions in the sweep. `strip_rules_only` retains the previous direct return and visual hold servo. `cbf_no_recovery` uses the scripted reference and disables supervision.
+- **Physical slip.** Wet contact permanently drops friction to a uniform draw from 0.090–0.105. Catastrophic slips use 0.005–0.020. Slip requires over 1 mm of measured material travel against the pads during a commanded pinch. The new recovery opens and recenters before taking a deeper bite, then regulates displacement from that bite. A failed retry latches a protective stop.
+- **Fair stop comparison.** `simple_backoff_stop` adds the shared 0.70 s timer and latched unload and release to `reactive_admittance`. It also stops if its single regrasp fails. Blackout durations are uniform on adjoining intervals of 0.30–0.70 s and 0.70–1.35 s. The first visible sample resets the timer. Detection is quantized to 100 Hz.
+- **Scoring.** `actual_slip_recovery` reports safe recoveries divided by physical slips, with counts and Wilson intervals. An empty denominator has a null estimate. Use `by_scenario` to distinguish wet-contact recovery from all slips, which include catastrophic events. A peak plastic strain of at least 0.001 disqualifies completion. `episodes[].extra` records the six event fields, the observed blind time and the physical terminal hold before protocol exclusions.
+- **Inference.** The sweep pairs outcomes by scenario and seed. Recovery comparisons use pairs where both arms slipped. Holm adjustment covers the eight method comparisons separately per endpoint for each mesh and the pooled set. The pooled set weights each paired seed equally. These development comparisons are exploratory.
+
+Run the development sweep from the repository root with the environment below active.
+
+```bash
+MUJOCO_GL=egl MPLBACKEND=Agg OPENBLAS_NUM_THREADS=1 python -m dvrk_tissue_recovery.bench.sweep --split dev --output results/benchmark_results_dev.json
+```
+
+## Archived v3.0 single-shot held-out test results
 
 The [test report](results/benchmark_results_test.json) records a clean checkout of **`v3.0-frozen` / `61f7693`**.
 The benchmark cycled through eight scenarios, assigning one per seed and testing all seven methods on it.
 **Fast** used n=160 seeds **2000–2159** and **hires** used n=80 seeds **6000–6079**.
-The [dev seeds](results/benchmark_results_dev.json) stayed strictly separate from this single-shot test (fast 1000–1079, hires 5000–5023).
+The v3 dev seeds stayed strictly separate from this single-shot test (fast 1000–1079, hires 5000–5023).
+All figures and tables in the following v3 sections describe the archived protocol.
 
 ### Completion and safety
 
@@ -118,7 +135,7 @@ The friction drop in `wet_slip` did not always cause the flap to slip. After con
 [Watch the MP4](demo/dvrk_tissue_recovery_demo.mp4) to see a regrasp after a friction drop, then a blackout that triggers unloading, jaw release and a stop that requires operator reset.
 These are illustrative trials separate from the test split.
 
-1. The [BC policy](src/dvrk_tissue_recovery/bench/policy.py) learns from five scripted demonstrations and proposes tool velocity and jaw position at 100 Hz.
+1. The [task reference](src/dvrk_tissue_recovery/bench/harness.py) commands a pinch and requests a pull once contact is detected. The archived v3 demo used a [BC policy](src/dvrk_tissue_recovery/bench/policy.py) trained on five scripted demonstrations.
 2. The [estimator](src/dvrk_tissue_recovery/perception/estimator.py) combines motor effort and visible flap motion. Only the oracle receives a simulated force sensor signal.
 3. The [shield](src/dvrk_tissue_recovery/control/strip.py) adjusts the pull and applies a control barrier function quadratic program (CBF-QP) to limit force, strain and motion toward the vessel.
 4. The [supervisor](src/dvrk_tissue_recovery/control/safety_fsm.py) can unload or regrip locally. A Tier-2 stop locks out automatic restart.
@@ -145,7 +162,7 @@ python -m dvrk_tissue_recovery.bench.figures --input results/benchmark_results_t
 The demo also writes `demo/demo_preview.png`. The figure command reads the saved test report without running the simulator.
 Use `pytest -m "slow or not slow"` to include rollouts and video encoding.
 
-### Reproduce the benchmark
+### Reproduce the archived v3 benchmark
 
 Use `dev` for iteration. To independently reproduce the frozen evaluation, run the following from the repository root with the environment above active.
 A detached worktree keeps the source at the tagged revision. Separate output paths preserve both original reports.
@@ -156,6 +173,6 @@ PYTHONPATH="$PWD/.work/frozen/src" python -m dvrk_tissue_recovery.bench.sweep --
 PYTHONPATH="$PWD/.work/frozen/src" python -m dvrk_tissue_recovery.bench.sweep --split test --workers 8 --output .work/repro_test.json
 ```
 
-The [sweep](src/dvrk_tissue_recovery/bench/sweep.py) selects the seed ranges above by split. A reproduction is a separate run and leaves the single-shot results unchanged.
+The detached v3 worktree selects the historical seed ranges. A reproduction is a separate run and leaves the single-shot results unchanged.
 
 [MIT license](LICENSE) · [Third-party notices](NOTICE) · [Mesh provenance](src/dvrk_tissue_recovery/assets/meshes.json)

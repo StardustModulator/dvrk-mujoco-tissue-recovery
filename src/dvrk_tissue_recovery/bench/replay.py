@@ -13,7 +13,6 @@ from .demo import Telemetry
 from .harness import run_episode
 from .ink import KEEP_OUT_RGBA
 from .integration import DEMO_FAULT, TissueEnvironment, controller_factory, estimator_factory
-from .policy import ActionChunkedBC, scripted_demos
 
 BLACKOUT = FaultSpec(visual_occlusion=True, occlusion_start_s=.78, occlusion_duration_s=.72)
 DURATION = 2.2
@@ -115,7 +114,7 @@ class Recorder(GroundTruthEvaluator):
             speed=self.stride*self._m.opt.timestep*FPS))
 
 
-def _episode(policy, fault):
+def _episode(fault):
     adapter = TissueEnvironment(fault, duration_s=DURATION)
     control = controller_factory(METHOD)
     try:
@@ -126,7 +125,7 @@ def _episode(policy, fault):
             recorder.control_tick(obs, estimate, cmd, control.supervisor)
             return cmd
 
-        result = run_episode(METHOD, "demo", fault, policy, adapter, estimator_factory(), record)
+        result = run_episode(METHOD, "demo", fault, None, adapter, estimator_factory(), record)
     finally:
         adapter.close()
     print(f"{result.steps} control ticks, {len(recorder.frames)} frames, "
@@ -145,8 +144,7 @@ def _episode(policy, fault):
 
 
 def trials():
-    policy = ActionChunkedBC().fit(scripted_demos())
-    return [_episode(policy, fault) for fault in (DEMO_FAULT, BLACKOUT)]
+    return [_episode(fault) for fault in (DEMO_FAULT, BLACKOUT)]
 
 
 class Cameras:

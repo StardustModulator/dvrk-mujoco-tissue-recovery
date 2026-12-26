@@ -19,8 +19,10 @@ LEGACY_ORACLE = "oracle_dv5_cbf_recovery"
 METHODS = {
     "unconstrained_bc": "Unconstrained BC",
     "raw_bc_cbf": "Raw BC + CBF",
+    "bc_cbf_recovery": "BC + CBF recovery",
     "strip_rules_only": "Rules only + CBF",
     "reactive_admittance": "Reactive admittance",
+    "simple_backoff_stop": "Backoff + stop",
     "cbf_no_recovery": "CBF without recovery",
     SENSORLESS: "Sensorless recovery",
     ORACLE: "DV5 wrist F/T + CBF",
@@ -73,9 +75,10 @@ def _interval(metric):
 
 
 def _method_labels(p, x, rows):
+    half = min(20, (PLOT_BOTTOM - PLOT_TOP) // (2 * len(rows)))
     for method, name, y in rows:
         if method == SENSORLESS:
-            p.box(x+11, y-20, x+WIDTH-11, y+20, TINT[BLUE], None)
+            p.box(x+11, y-half, x+WIDTH-11, y+half, TINT[BLUE], None)
         p.text(x+26, y, name, 20, BLUE if method == SENSORLESS else INK,
                bold=method == SENSORLESS)
 
@@ -144,12 +147,16 @@ def _loads(p, summary):
         p.mono(right, 610, f"{maximum:.2f}", 16, anchor="rm")
 
 
-def _rate(p, right, y, metric, color):
+def _rate(p, right, y, metric, color, *, compact=False):
     values = _interval(metric)
     if values is None:
         p.mono(right, y, "No cases", 18, MUTED, anchor="rm")
         return
     value, lo, hi = values
+    if compact:
+        p.mono(right, y, f"{value:.1f}% [{lo:.1f}, {hi:.1f}] n={metric['n']}",
+               14, color, bold=True, anchor="rm")
+        return
     p.mono(right, y-10, f"{value:.1f}%  (n={metric['n']})", 18, color, bold=True, anchor="rm")
     p.mono(right, y+10, f"[{lo:.1f}, {hi:.1f}]", 16, MUTED, anchor="rm")
 
@@ -162,8 +169,9 @@ def _rase(p, summary, confidence):
                       (x+583, "TPR / Stop required"), (x+829, "FPR / No stop required")):
         p.text(pos, 782, name, 18, bold=True, anchor="rm" if pos > x+300 else "lm")
     supervised = [(method, name) for method, name, _ in _method_rows(summary)
-                  if method in ("strip_rules_only", SENSORLESS, ORACLE, LEGACY_ORACLE)]
-    spacing = 47 if len(supervised) == 3 else 70
+                  if method in ("strip_rules_only", "bc_cbf_recovery", "simple_backoff_stop",
+                                SENSORLESS, ORACLE, LEGACY_ORACLE)]
+    spacing = 141 // len(supervised)
     for i, (method, name) in enumerate(supervised):
         top = 802 + 2*i*spacing
         p.line([(x+26, top), (x+WIDTH-26, top)], RULE, 1)
@@ -173,8 +181,8 @@ def _rase(p, summary, confidence):
             y = top + spacing // 2 + spacing*j
             row = summary[mesh][method]
             p.mono(x+267, y, ("Fast", "Hi-res")[j], 18, color, bold=True)
-            _rate(p, x+583, y, row["escalation_tpr_pct"], GREEN)
-            _rate(p, x+829, y, row["escalation_fpr_pct"], RUST)
+            _rate(p, x+583, y, row["escalation_tpr_pct"], GREEN, compact=spacing < 42)
+            _rate(p, x+829, y, row["escalation_fpr_pct"], RUST, compact=spacing < 42)
 
 
 def _perception(report, summary):

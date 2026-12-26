@@ -551,7 +551,7 @@ def test_factory_separates_raw_qp_and_task_controls():
     np.testing.assert_array_equal(cmd.ee_vel_cmd, action[:3])
     assert cmd.jaw_pos_cmd == action[3]
     assert raw(obs, estimate(force=3.5), action).force_barrier_active
-    for method in ("strip_rules_only", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
+    for method in ("strip_rules_only", "bc_cbf_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
         full = controller_factory(method)
         assert isinstance(full, StripController) and isinstance(full.supervisor, SafetySupervisor)
         assert full.qp.nogo_reserve_m == raw.qp.nogo_reserve_m
@@ -574,3 +574,33 @@ def test_reactive_admittance_backs_off_and_regrasps_without_qp():
     slip = controller(replace(obs, timestamp=.02), estimate(RegimeEstimate.SLIP), action)
     assert slip.recovery_action is RecoveryAction.REGRASP and slip.jaw_pos_cmd > CLOSED
     assert controller(replace(obs, timestamp=.42), estimate(), action).jaw_pos_cmd == CLOSED
+
+
+@pytest.mark.parametrize("method", ["simple_backoff_stop", "sensorless_cbf_recovery"])
+def test_identical_boundary_and_protective_release(method):
+    from dvrk_tissue_recovery.bench.integration import controller_factory
+
+    control = controller_factory(method)
+    assert control.supervisor.occlusion_timeout_s == .70
+    action = np.r_[PULL, CLOSED]
+    loaded = estimate(force=1., strain=.15)
+
+    def step(t, blind, est=loaded):
+        obs = observation(t, xyz=(0., 0., .12), jaw=.14, occluded=blind)
+        return control(obs, est, action)
+
+    assert not step(0., False).auto_resume_locked
+    assert not step(.1, True).auto_resume_locked
+    assert not step(.79, True).auto_resume_locked
+    assert not step(.8, False).auto_resume_locked  # vision returned right on the boundary
+    assert not step(1., True).auto_resume_locked
+    assert not step(1.69, True).auto_resume_locked
+    unload = step(1.70, True)
+    assert unload.auto_resume_locked and unload.release_phase is ReleasePhase.SAFE_UNLOAD
+    assert unload.ee_vel_cmd[2] > 0. and unload.jaw_pos_cmd == CLOSED
+    release = step(1.71, False, estimate(force=0., strain=0.))
+    assert release.auto_resume_locked and release.release_phase is ReleasePhase.SAFE_RELEASE_FREEZE
+    assert not release.ee_vel_cmd.any()
+    assert step(2., False).jaw_pos_cmd == control.supervisor.jaw_open_rad
+    control.operator_reset()
+    assert not step(2.1, False).auto_resume_locked

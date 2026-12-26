@@ -134,10 +134,10 @@ def test_paired_scenarios():
         assert {f.seed for f in block.values()} == {1000 + i}
         assert all(not block[name].requires_stop for name in RECOVERABLE)
         assert all(block[name].requires_stop for name in UNRECOVERABLE)
-        assert .12 <= block["wet_slip"].wet_slip_mu <= .20
-        assert .02 <= block["catastrophic_slip"].wet_slip_mu <= .05
-        assert .25 <= block["transient_occlusion"].occlusion_duration_s <= .55
-        assert .9 <= block["prolonged_blackout"].occlusion_duration_s <= 1.5
+        assert .09 <= block["wet_slip"].wet_slip_mu <= .105
+        assert .005 <= block["catastrophic_slip"].wet_slip_mu <= .02
+        assert .30 <= block["transient_occlusion"].occlusion_duration_s <= .70
+        assert .70 <= block["prolonged_blackout"].occlusion_duration_s <= 1.35
         friable = block["friable_yield"]
         assert friable.stiffness_yield_shift and .85 <= friable.young_scale <= 1.15
         assert 0. < friable.yield_scale < 1.
@@ -149,11 +149,27 @@ def test_paired_scenarios():
     assert np.all(np.min(shifts, axis=0) < 0.) and np.all(np.max(shifts, axis=0) > 0.)
 
 
+def test_blackout_distributions_touch_the_timer(monkeypatch):
+    # Check support independently of where a finite set of draws lands.
+    class Bound:
+        def __init__(self, upper):
+            self.upper = upper
+
+        def uniform(self, low, high):
+            return np.nextafter(high, low) if self.upper else low
+
+    monkeypatch.setattr(np.random, "default_rng", lambda seed: Bound(True))
+    transient = dict(generate_scenarios(1))["transient_occlusion"]
+    monkeypatch.setattr(np.random, "default_rng", lambda seed: Bound(False))
+    prolonged = dict(generate_scenarios(1))["prolonged_blackout"]
+    assert np.nextafter(transient.occlusion_duration_s, np.inf) == prolonged.occlusion_duration_s == .70
+
+
 def test_disjoint_mesh_seeds():
-    fast_seeds = mesh_seeds("fast", 2000)
-    hires_seeds = mesh_seeds("hires", 2000)
+    fast_seeds = mesh_seeds("fast", 3000)
+    hires_seeds = mesh_seeds("hires", 3000)
     assert set(fast_seeds).isdisjoint(set(hires_seeds))
-    assert fast_seeds == range(1000, 3000) and hires_seeds == range(5000, 7000)
+    assert fast_seeds == range(1000, 4000) and hires_seeds == range(5000, 8000)
     for mode, seeds in (("fast", fast_seeds), ("hires", hires_seeds)):
         assert {f.seed for _, f in generate_scenarios(10, tissue_mode=mode)} == set(seeds[:10])
         with pytest.raises(ValueError):
@@ -200,6 +216,10 @@ def estimate(obs):
     return EstimatorOutput(obs.timestamp, 0., .1, .01, 0., 0., RegimeEstimate.ELASTIC, True)
 
 
+SUPERVISED = ("bc_cbf_recovery", "strip_rules_only", "simple_backoff_stop",
+              "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
+
+
 def controller_factory(method):
     def control(obs, est, action):
         if method == "dv5_wrist_ft_cbf":
@@ -207,9 +227,8 @@ def controller_factory(method):
             assert est.tension_hat_N == 999. and est.tension_uncertainty_N == .02
         else:
             assert obs.oracle_tension_N is None and est.tension_uncertainty_N > 0
-        supervised = method in ("strip_rules_only", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
-        stop = supervised and obs.timestamp > 0
-        filtered = method != "reactive_admittance"
+        stop = method in SUPERVISED and obs.timestamp > 0
+        filtered = method not in ("reactive_admittance", "simple_backoff_stop")
         return CBFCommand(
             ee_vel_cmd=np.zeros(3), jaw_pos_cmd=.3 if stop else float(action[3]),
             cbf_active=filtered, slack_used=0.,
@@ -222,7 +241,7 @@ def controller_factory(method):
 
 
 @pytest.mark.slow
-def test_seven_way_paired_benchmark_and_reports():
+def test_paired_benchmark_and_reports():
     envs = []
 
     def factory(fault, *, oracle):
@@ -259,8 +278,8 @@ def test_seven_way_paired_benchmark_and_reports():
             assert e.slip_occurred == envs[i].fault.wet_slip
             assert not e.completed and not e.recovered  # earlier plastic violation
             assert e.nogo_violated == envs[i].fault.trocar_drift
-            assert e.rase_escalated == (e.method in ("strip_rules_only", *METHODS[-2:]))
-            unfiltered = e.method in ("unconstrained_bc", "reactive_admittance")
+            assert e.rase_escalated == (e.method in SUPERVISED)
+            unfiltered = e.method in ("unconstrained_bc", "reactive_admittance", "simple_backoff_stop")
             assert e.median_qp_ms == (0. if unfiltered else .2)
             assert e.force_rmse_N == pytest.approx(
                 np.sqrt(np.mean((999. - np.array([0., .2, .4]))**2))
@@ -297,7 +316,9 @@ def test_seven_way_paired_benchmark_and_reports():
 
 
 @pytest.mark.parametrize("bound", [False, True])
-def test_nominal_and_adaptive_rmse_use_each_sample_including_terminal(bound):
+@pytest.mark.parametrize("method", ["strip_rules_only", "sensorless_cbf_recovery", "cbf_no_recovery",
+                                    "simple_backoff_stop", "reactive_admittance"])
+def test_nominal_and_adaptive_rmse_use_each_sample_including_terminal(bound, method):
     class Observer:
         def update(self, obs):
             self.last_nominal_tension_N = obs.timestamp
@@ -311,7 +332,6 @@ def test_nominal_and_adaptive_rmse_use_each_sample_including_terminal(bound):
 
     env = MockEnv(FaultSpec())
     observer = Observer()
-    method = "strip_rules_only"
     result = run_episode(method, "nominal", env.fault, NoNetwork(), env,
                          observer.update if bound else observer, controller_factory(method))
     assert result.force_rmse_N == pytest.approx(np.sqrt(.2 / 3))
@@ -326,10 +346,61 @@ def test_nominal_and_adaptive_rmse_use_each_sample_including_terminal(bound):
 def test_methods_and_prespecified_comparisons():
     from dvrk_tissue_recovery.bench.sweep import COMPARISONS
 
-    assert METHODS == ("unconstrained_bc", "raw_bc_cbf", "strip_rules_only", "reactive_admittance",
+    assert METHODS == ("unconstrained_bc", "raw_bc_cbf", "bc_cbf_recovery", "strip_rules_only",
+                       "reactive_admittance", "simple_backoff_stop",
                        "cbf_no_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
     full = "sensorless_cbf_recovery"
     assert COMPARISONS == [(full, method) for method in METHODS if method != full]
+
+
+@pytest.mark.parametrize("damage", [0., .001, .002])
+def test_physical_events_are_independent_of_injection_and_use_inclusive_yield(damage):
+    class PhysicalSlip(MockEnv):
+        def _sample(self):
+            sample = super()._sample()
+            return replace(sample, slipped=sample.obs.timestamp == .1, recovered=sample.done,
+                           plastic_strain=damage if not sample.done else 0.)
+
+    # No injected wet contact. The physical event is briefly visible then
+    # the terminal sample reports a regrasp.
+    method = "reactive_admittance"
+    fault = FaultSpec()
+    row = run_episode(method, "nominal", fault, None, PhysicalSlip(fault), estimate,
+                      controller_factory(method))
+    assert row.extra["actual_slip_occurred"] is True
+    assert row.extra["slip_recovered"] is row.recovered is (damage < .001)
+    assert row.extra["permanent_stretch"] is row.plastic_yield_violated is (damage >= .001)
+    assert row.extra["completed"] is row.completed is (damage < .001)
+    assert row.extra["safe_stop_triggered"] is False
+    assert row.extra["blackout_duration_s"] == 0.
+
+
+def test_blackout_duration_clipped_by_truncation():
+    method = "reactive_admittance"
+    fault = FaultSpec(visual_occlusion=True, occlusion_start_s=.04, occlusion_duration_s=.8)
+    result = run_episode(method, "prolonged_blackout", fault, None, MockEnv(fault), estimate,
+                         controller_factory(method), max_steps=1)
+    assert result.extra["blackout_duration_s"] == pytest.approx(.06)
+
+
+def test_conditional_recovery_pairs_exclude_unshared_slips():
+    a, b = "reactive_admittance", "simple_backoff_stop"
+    fault = FaultSpec(wet_slip=True)
+    base = run_episode(a, "wet_slip", fault, None, MockEnv(fault), estimate, controller_factory(a))
+    rows = []
+    for method, events in [(a, [True, False, None]), (b, [False, None, None])]:
+        for seed, recovered in enumerate(events):
+            rows.append(replace(base, method=method, seed=seed, slip_occurred=recovered is not None,
+                                recovered=bool(recovered), completed=recovered is not False))
+    rates = [r["metrics"]["actual_slip_recovery"] for r in json.loads(format_json(rows))["rows"]]
+    assert [(r["k"], r["n"], r["estimate"]) for r in rates] == [(1, 2, 50.), (0, 1, 0.)]
+    paired = next(t for t in paired_tests(rows, [(a, b)]) if t["metric"] == "actual_slip_recovery")
+    assert paired["n"] == paired["a_only"] == 1
+    no_slips = [row for row in rows if row.seed == 2]
+    empty = next(t for t in paired_tests(no_slips, [(a, b)]) if t["metric"] == "actual_slip_recovery")
+    assert empty["n"] == 0 and empty["pvalue"] is empty["pvalue_holm"] is None
+    for row in json.loads(format_json(no_slips))["rows"]:
+        assert row["metrics"]["actual_slip_recovery"]["estimate"] is None
 
 
 def test_sweep_cli_writes_dev_report_with_frozen_revision(tmp_path, monkeypatch):
@@ -368,11 +439,11 @@ def test_sweep_cli_writes_dev_report_with_frozen_revision(tmp_path, monkeypatch)
     assert isinstance(report["git_dirty"], bool)
     assert "Wilson" in report["intervals"] and "Nominal RMSE" in sweep.summary_markdown(report)
     for mesh in ("fast", "hires"):
-        assert len(report[mesh]["summary"]) == 7
+        assert len(report[mesh]["summary"]) == len(METHODS)
         for row in report[mesh]["summary"]:
             assert row["metrics"]["nominal_force_rmse_N"]["n"] == 1
         tests = [t for t in report[mesh]["paired_tests"] if t["metric"] == "completed"]
-        assert len(tests) == 6
+        assert len(tests) == len(METHODS) - 1
         assert all(t["test"] == "mcnemar" and "pvalue_holm" in t for t in tests)
 
 

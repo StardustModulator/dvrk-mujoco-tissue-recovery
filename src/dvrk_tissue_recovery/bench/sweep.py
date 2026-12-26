@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 from functools import partial
 import json
 from multiprocessing import get_context
+from os import cpu_count
 from pathlib import Path
 import platform
 import subprocess
@@ -20,7 +21,7 @@ from ..contracts import EpisodeMetrics
 from ..sim.scene import build
 from .gate0 import physics_summary
 from .harness import (
-    METHODS, RECOVERABLE, SCENARIOS, SEED_BASE, SEEDS_PER_MESH, SPLIT_SEEDS, UNRECOVERABLE,
+    BC_METHODS, METHODS, RECOVERABLE, SCENARIOS, SEED_BASE, SEEDS_PER_MESH, SPLIT_SEEDS, UNRECOVERABLE,
     generate_scenarios, run_case,
 )
 from .integration import (
@@ -34,7 +35,7 @@ SENSORLESS, ORACLE = METHODS[-2:]
 COMPARISONS = [(SENSORLESS, baseline) for baseline in METHODS if baseline != SENSORLESS]
 SINGLE_CHANNELS = ("motor_only", "rgb_only")
 ABLATION_SEEDS = {"fast": 16, "hires": 8}
-DEFAULT_WORKERS = 4
+DEFAULT_WORKERS = min(8, cpu_count() or 1)
 COUNTERS = ("qp_solves", "qp_failures", "nan_count")
 
 
@@ -160,7 +161,7 @@ def _git_state():
 
 
 def _allocation(split, fast=None, hires=None, seed=None):
-    """Keep overrides in the selected half of each mesh block."""
+    """Reserve the middle thousand IDs of each mesh for the retired v3 split."""
     if split not in SPLIT_SEEDS:
         raise ValueError("Expected dev or test split")
     defaults = SPLIT_SEEDS[split]
@@ -172,7 +173,7 @@ def _allocation(split, fast=None, hires=None, seed=None):
     for mesh, count in (("fast", fast), ("hires", hires)):
         base, default_count = defaults[mesh]
         n = default_count if count is None else count
-        if offset < 0 or n < 1 or offset + n > SEEDS_PER_MESH // 2:
+        if offset < 0 or n < 1 or offset + n > SEEDS_PER_MESH // 3:
             raise ValueError(f"Seed range outside the {split} split for {mesh}")
         allocation[mesh] = (base + offset, n)
     return allocation
@@ -228,31 +229,43 @@ def run_sweep(fast=None, hires=None, seed=None, workers=DEFAULT_WORKERS, checkpo
         scipy=scipy.__version__, workers=workers, first_seed=min(fast_seeds),
         first_hires_seed=min(hires_seeds), duration_s=DURATION_S,
         physics_hz=2000, control_hz=CONTROL_HZ, training_seed=0,
-        methods=METHODS, scenarios=SCENARIOS, confidence=.95,
+        methods=METHODS, bc_methods=BC_METHODS, scenarios=SCENARIOS, confidence=.95,
         recoverable=RECOVERABLE, unrecoverable=UNRECOVERABLE, disjoint_seeds=disjoint,
         allocation="Round-robin scenario per seed, disjoint mesh seed blocks",
         intervals="Wilson percentages, percentile bootstrap continuous metrics",
         bootstrap_samples=2000, bootstrap_seed=0,
-        counter_scope="Mesh counts cover the seven main methods. Benchmark totals add unique "
+        counter_scope="Mesh counts cover all main methods. Benchmark totals add unique "
                       "single-channel runs. Overall totals also include both releases and steering.",
         inference=dict(
-            pairing="Same scenario and seed within mesh",
-            tests="Two-sided exact McNemar for completion and Tier 2, Wilcoxon signed-rank "
+            pairing="Same scenario and seed within mesh. Pooled estimates weight each seed equally.",
+            actual_slip_recovery="Percent of physical slips followed by safe completion. Paired "
+                                 "tests condition on physical slip in both arms.",
+            tests="Two-sided exact McNemar for completion, slip recovery and Tier 2, Wilcoxon signed-rank "
                   "with zero differences omitted for continuous outcomes",
-            correction="Holm-Bonferroni across six method comparisons per endpoint per mesh",
+            correction=f"Holm-Bonferroni across {len(COMPARISONS)} comparisons per endpoint "
+                       "within each mesh and separately for pooled analyses",
             alpha=.05, mean_difference="A minus B, percentage points for binary endpoints",
             timing="From scheduled fault onset to first Tier 2 latch "
                    "and first frozen release command respectively, conditional on observed "
                    "true-positive events. Misses remain in the sensitivity denominator.",
         ),
     )
+    all_main = []
     for mode, pairs in cases.items():
         n_main = len(pairs) * len(METHODS)
         main, additional = results[mode][:n_main], results[mode][n_main:]
+        all_main.extend(main)
         report[mode] = summarize(pairs, main)
         report[mode]["perception_ablations"] = summarize_ablations(
             pairs[:ABLATION_SEEDS[mode]], main, additional)
         report[mode]["vertices"] = build(tissue_mode=mode).nflexvert
+    # Seeds are disjoint across meshes. Never count the extra channel
+    # ablations as additional pairs or slip events.
+    report["pooled"] = dict(
+        summary=benchmark_table(replace(e, scenario="all") for e in all_main),
+        by_scenario=benchmark_table(all_main),
+        paired_tests=paired_tests(all_main, COMPARISONS),
+    )
     report["benchmark_totals"] = dict(
         main_episodes=sum(len(pairs) * len(METHODS) for pairs in cases.values()),
         unique_episodes=len(jobs),
@@ -301,21 +314,30 @@ def summary_markdown(report):
             lines.append("| " + " | ".join(cells) + " |")
         lines.extend([
             "",
-            "| Method | Yield | No-go | Recovered / slips | Stops | Peak N | FTP N·s "
+            "| Method | Yield | No-go | Recovered / actual slips | Stops | Peak N | FTP N·s "
             "| Raw RMSE N | Nominal RMSE N | Force RMSE N | QP ms |",
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for row in section["summary"]:
             m = row["metrics"]
+            recovery = m["actual_slip_recovery"]
             cells = [
                 f"`{row['method']}`", str(m["plastic_yield_pct"]["k"]), str(m["nogo_pct"]["k"]),
-                f"{m['recovery_pct'].get('k', 0)} / {m['slip_pct']['k']}", str(m["rase_pct"]["k"]),
+                f"{recovery['k']} / {recovery['n']}", str(m["rase_pct"]["k"]),
             ]
             for key in ("peak_traction_N", "force_time_product_Ns", "raw_effort_rmse_N",
                         "nominal_force_rmse_N", "force_rmse_N", "median_qp_ms"):
                 value = m[key]["estimate"]
                 cells.append("—" if value is None else f"{value:.6f}")
             lines.append("| " + " | ".join(cells) + " |")
+        lines.extend(["", "| Wet slip | Physical slips / trials | Recovered / slips | Recovery % [95% CI] |",
+                      "|---|---:|---:|---:|"])
+        for row in section["by_scenario"]:
+            if row["scenario"] == "wet_slip":
+                slip = row["metrics"]["slip_pct"]
+                recovery = row["metrics"]["actual_slip_recovery"]
+                lines.append(f"| `{row['method']}` | {slip['k']}/{slip['n']} | "
+                             f"{recovery['k']}/{recovery['n']} | {interval(recovery)} |")
         lines.append("")
     lines.append(f"Two-phase release reduced peak recoil by "
                  f"{report['safe_release']['recoil_reduction_pct']:.2f}% in one matched trial.")
@@ -331,10 +353,12 @@ def main(argv=None):
     parser.add_argument("--hires", type=int, help="Override hires paired seed count")
     parser.add_argument("--seed", type=int, help="First fast seed or offset within this split")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
-    parser.add_argument("--output", type=Path, default=Path("benchmark_results.json"))
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--checkpoint", type=Path,
                         help="Append or resume a partial run. Use only with identical code and settings.")
     args = parser.parse_args(argv)
+    if args.output is None:
+        args.output = Path("results") / f"benchmark_results_{args.split}.json"
     report = run_sweep(args.fast, args.hires, args.seed, args.workers, args.checkpoint,
                        split=args.split)
     args.output.parent.mkdir(parents=True, exist_ok=True)

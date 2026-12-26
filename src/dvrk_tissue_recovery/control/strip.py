@@ -9,6 +9,8 @@ from ..contracts import CBFCommand, RecoveryAction, RegimeEstimate, SafetyTier
 from .cbf_qp import CapsuleFixture, RobustISSfCBFQP
 from .safety_fsm import SafetySupervisor
 
+BLACKOUT_TIMEOUT_S = .70
+
 
 def _strip_qp():
     """The same nominal geometry and isotropic engineering reserve for every QP."""
@@ -72,17 +74,41 @@ class ReactiveAdmittance:
             retry_count=int(retry), auto_resume_locked=False)
 
 
+class SimpleBackoffStop(ReactiveAdmittance):
+    """One timed retry, with the same blackout timer and latched release."""
+
+    def __init__(self):
+        super().__init__()
+        self.supervisor = SafetySupervisor(_strip_qp(), occlusion_timeout_s=BLACKOUT_TIMEOUT_S)
+
+    def operator_reset(self):
+        self.supervisor.operator_reset()
+        self.home_z = self.regrasp_start = None
+
+    def __call__(self, obs, est, action):
+        command = super().__call__(obs, est, action)
+        return self.supervisor.guard_backoff(obs, est, command)
+
+
 class StripController:
     """Express velocity barriers in world coordinates despite a moving pivot."""
 
     # The 0.4 mm reserve over the hold goal covers servo and grasp motion.
     HOLD_M = .0054
 
-    def __init__(self, recovery: bool):
+    def __init__(self, recovery: bool, *, staged_regrasp: bool = True):
         self.qp = _strip_qp()
-        self.supervisor = (SafetySupervisor(
-            self.qp, recovery_time_s=.54, saturation_timeout_s=.20, occlusion_timeout_s=.70,
-            regrasp_depth_m=.0014) if recovery else None)
+        self.staged_regrasp = staged_regrasp
+        self.supervisor = None
+        if recovery:
+            # Match the single attempt of the backoff controller. Repeated
+            # loss of the new bite calls for release, not another pull.
+            self.supervisor = SafetySupervisor(
+                self.qp, max_retries=1 if staged_regrasp else 2,
+                recovery_time_s=.64 if staged_regrasp else .54, saturation_timeout_s=.20,
+                occlusion_timeout_s=BLACKOUT_TIMEOUT_S,
+                regrasp_depth_m=.002 if staged_regrasp else .0014,
+                approach_clearance_m=.0055 if staged_regrasp else 0.)
         self.operator_reset()
 
     def operator_reset(self):
@@ -90,6 +116,7 @@ class StripController:
             self.supervisor.operator_reset()
         self.previous = None
         self.retried = False
+        self.bite_z = None
         self.bowing = False
         self.yielded = False
 
@@ -113,8 +140,16 @@ class StripController:
         if abs(y - self.center_y) < .00002 and abs(speed) < .0001:
             u[1] = speed = 0.
         jaw = action[3]
-        if self.retried:
-            # The deeper bite after a slip lies outside the BC demonstrations.
+        if self.retried and self.staged_regrasp:
+            # Re-zero on leaving the regrasp state. A gentle encoder servo
+            # avoids chasing pixel jumps under a marginal pinch. The slip
+            # detector and safety barriers still see the moving RGB edge.
+            if self.bite_z is None:
+                self.bite_z = obs.ee_pose[2, 3]
+            extension = self.bite_z - obs.ee_pose[2, 3]
+            u[2] = np.clip(20. * (extension - self.HOLD_M), -.012, .01)
+            jaw = .038
+        elif self.retried:
             u[2] = np.clip(24. * (est.strain_hat * self.qp.rest_length_m - self.HOLD_M), -.018, .01)
             jaw = .038
         elif est.contact_detected:
@@ -155,5 +190,7 @@ class StripController:
             cmd = self.supervisor.step(obs, est, u, jaw, v_mount=mount,
                                        unrecoverable_fault=unrecoverable_fault)
         self.previous = pivot, obs.timestamp
-        self.retried |= cmd.recovery_action == RecoveryAction.REGRASP
+        if cmd.recovery_action == RecoveryAction.REGRASP:
+            self.retried = True
+            self.bite_z = None
         return cmd
