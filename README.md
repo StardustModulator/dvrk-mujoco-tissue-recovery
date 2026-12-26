@@ -2,140 +2,183 @@
 
 In MuJoCo 4.2.0, the controller uses a simulated Classic dVRK PSM to pull back an elasto-plastic flap, regrip after a slip and release tension if the camera stays dark.
 
-## v4.0 Stage 1 · development only
+## v4.0 single-shot held-out test results
 
-The primary controller, `sensorless_cbf_recovery`, uses a scripted pinch and pull, an RGB and motor estimator with online stiffness estimation, a CBF-QP and a two-tier supervisor.
-The [dev results](results/benchmark_results_dev.json) cover 80 fast seeds (1000–1079) and 24 hires seeds (5000–5023), one scenario per seed.
-Calibration used these same seeds. The v4 held-out ranges (3000–3159 and 7000–7079) remain reserved.
+The [test report](results/benchmark_results_test.json) was produced from a clean checkout of **`v4.0-frozen` / `e347493`** (`git_dirty: false`).
+`git diff v4.0-frozen -- src/ tests/` is empty, so no source or test changed between the freeze and this report.
+The benchmark cycles through eight scenarios, assigns one per seed and runs all nine methods on it.
+**Fast** used n=160 seeds **3000–3159** and **hires** used n=80 seeds **7000–7079**.
+These ranges are disjoint from the development seeds (fast 1000–1079, hires 5000–5023).
 
-- **Policy audit.** `bc_cbf_recovery` replaces the scripted reference with the BC network under the same supervisor. Only this comparator, `unconstrained_bc` and `raw_bc_cbf` use learned actions in the sweep. `strip_rules_only` retains the previous direct return and visual hold servo. `cbf_no_recovery` uses the scripted reference and disables supervision.
-- **Physical slip.** Wet contact permanently drops friction to a uniform draw from 0.090–0.105. Catastrophic slips use 0.005–0.020. Slip requires over 1 mm of measured material travel against the pads during a commanded pinch. The new recovery opens and recenters before taking a deeper bite, then regulates displacement from that bite. A failed retry latches a protective stop.
-- **Fair stop comparison.** `simple_backoff_stop` adds the shared 0.70 s timer and latched unload and release to `reactive_admittance`. It also stops if its single regrasp fails. Blackout durations are uniform on adjoining intervals of 0.30–0.70 s and 0.70–1.35 s. The first visible sample resets the timer. Detection is quantized to 100 Hz.
-- **Scoring.** `actual_slip_recovery` reports safe recoveries divided by physical slips, with counts and Wilson intervals. An empty denominator has a null estimate. Use `by_scenario` to distinguish wet-contact recovery from all slips, which include catastrophic events. A peak plastic strain of at least 0.001 disqualifies completion. `episodes[].extra` records the six event fields, the observed blind time and the physical terminal hold before protocol exclusions.
-- **Inference.** The sweep pairs outcomes by scenario and seed. Recovery comparisons use pairs where both arms slipped. Holm adjustment covers the eight method comparisons separately per endpoint for each mesh and the pooled set. The pooled set weights each paired seed equally. These development comparisons are exploratory.
+Run provenance: the sweep started with 8 workers. At 1792 of 2208 episodes the kernel out-of-memory killer stopped it at 13:24 IST.
+It was resumed from the same checkpoint with 4 workers and finished at 13:38 IST. The checkpoint validates a contiguous, correctly paired prefix, and all 2208 checkpoint rows match the saved report exactly.
+The report therefore records `workers: 4`. Worker count does not enter the simulation.
 
-Run the development sweep from the repository root with the environment below active.
+The summary figure labels this run `TEST SPLIT`. The figure code only prints a frozen-tag label for the v3.0 frozen commit, and `src/` was left unchanged.
 
-```bash
-MUJOCO_GL=egl MPLBACKEND=Agg OPENBLAS_NUM_THREADS=1 python -m dvrk_tissue_recovery.bench.sweep --split dev --output results/benchmark_results_dev.json
-```
+### What changed since v3
 
-## Archived v3.0 single-shot held-out test results
-
-The [test report](results/benchmark_results_test.json) records a clean checkout of **`v3.0-frozen` / `61f7693`**.
-The benchmark cycled through eight scenarios, assigning one per seed and testing all seven methods on it.
-**Fast** used n=160 seeds **2000–2159** and **hires** used n=80 seeds **6000–6079**.
-The v3 dev seeds stayed strictly separate from this single-shot test (fast 1000–1079, hires 5000–5023).
-All figures and tables in the following v3 sections describe the archived protocol.
+- **Policy audit.** `bc_cbf_recovery` runs the BC network under the same supervisor as `sensorless_cbf_recovery`. Only it, `unconstrained_bc` and `raw_bc_cbf` use learned actions.
+- **Physical slip.** Wet contact drops friction to 0.090–0.105 and catastrophic slips to 0.005–0.020. A slip is over 1 mm of material travel against the pads during a commanded pinch. Recovery opens, recenters, takes a deeper bite and regulates displacement from that bite. A failed retry latches a protective stop.
+- **Fair stop comparison.** `simple_backoff_stop` adds the shared 0.70 s blackout timer and latched unload and release to `reactive_admittance`, and stops if its single regrasp fails.
+- **Blackouts.** Transient occlusions last 0.30–0.70 s and prolonged blackouts 0.70–1.35 s, drawn uniformly.
 
 ### Completion and safety
 
-Brackets give Wilson 95% confidence intervals in percent. Overall completion counts required stops as incomplete.
-Recoverable completion covers the six scenarios without a required stop, including the out-of-margin stress test.
+Brackets are Wilson 95% intervals. Counts are completed episodes over episodes.
+Overall completion counts protective stops as incomplete. Recoverable completion covers the six scenarios without a required stop, including the out-of-margin vessel stress test.
 
-| Mesh | Method | Overall [95% CI] | Recoverable [95% CI] | Plastic yield | No-go | Tier-2 TPR / FPR |
-|---|---|---:|---:|---:|---:|---:|
-| fast | `unconstrained_bc` | 33.1% [26.3–40.7] | 44.2% [35.6–53.1] | 13.8% | 16.9% | 0.0% / 0.0% |
-| fast | `raw_bc_cbf` | 37.5% [30.4–45.2] | 50.0% [41.2–58.8] | 12.5% | 12.5% | 0.0% / 0.0% |
-| fast | `strip_rules_only` | 59.4% [51.6–66.7] | 79.2% [71.1–85.5] | 0.0% | 11.9% | 100.0% / 0.0% |
-| fast | `reactive_admittance` | 59.4% [51.6–66.7] | 79.2% [71.1–85.5] | 0.0% | 12.5% | 0.0% / 0.0% |
-| fast | `cbf_no_recovery` | 38.1% [31.0–45.8] | 50.8% [42.0–59.6] | 12.5% | 12.5% | 0.0% / 0.0% |
-| fast | **`sensorless_cbf_recovery`** | **60.0% [52.3–67.3]** | 80.0% [72.0–86.2] | 0.0% | 11.9% | 100.0% / 0.8% |
-| fast | `dv5_wrist_ft_cbf` | 61.9% [54.2–69.0] | 82.5% [74.7–88.3] | 0.0% | 11.9% | 100.0% / 0.8% |
-| hires | `unconstrained_bc` | 37.5% [27.7–48.5] | 50.0% [37.7–62.3] | 13.8% | 12.5% | 0.0% / 0.0% |
-| hires | `raw_bc_cbf` | 37.5% [27.7–48.5] | 50.0% [37.7–62.3] | 12.5% | 12.5% | 0.0% / 0.0% |
-| hires | `strip_rules_only` | 61.2% [50.3–71.2] | 81.7% [70.1–89.4] | 0.0% | 12.5% | 100.0% / 0.0% |
-| hires | `reactive_admittance` | 61.2% [50.3–71.2] | 81.7% [70.1–89.4] | 0.0% | 12.5% | 0.0% / 0.0% |
-| hires | `cbf_no_recovery` | 37.5% [27.7–48.5] | 50.0% [37.7–62.3] | 12.5% | 12.5% | 0.0% / 0.0% |
-| hires | **`sensorless_cbf_recovery`** | **61.2% [50.3–71.2]** | 81.7% [70.1–89.4] | 0.0% | 12.5% | 100.0% / 0.0% |
-| hires | `dv5_wrist_ft_cbf` | 61.2% [50.3–71.2] | 81.7% [70.1–89.4] | 0.0% | 12.5% | 100.0% / 0.0% |
+| Mesh | Method | Overall [95% CI] | Recoverable [95% CI] | Plastic yield | No-go | Tier-2 TPR | Tier-2 FPR |
+|---|---|---:|---:|---:|---:|---:|---:|
+| fast | `unconstrained_bc` | 58/160 = 36.2% [29.2–43.9] | 58/120 = 48.3% [39.6–57.2] | 22/160 | 22/160 | 0/40 | 0/120 |
+| fast | `raw_bc_cbf` | 61/160 = 38.1% [31.0–45.8] | 61/120 = 50.8% [42.0–59.6] | 20/160 | 19/160 | 0/40 | 0/120 |
+| fast | `bc_cbf_recovery` | 101/160 = 63.1% [55.4–70.2] | 101/120 = 84.2% [76.6–89.6] | 0/160 | 17/160 | 40/40 | 0/120 |
+| fast | `strip_rules_only` | 82/160 = 51.2% [43.6–58.9] | 82/120 = 68.3% [59.6–76.0] | 0/160 | 17/160 | 40/40 | 15/120 |
+| fast | `reactive_admittance` | 81/160 = 50.6% [43.0–58.3] | 81/120 = 67.5% [58.7–75.2] | 0/160 | 18/160 | 0/40 | 0/120 |
+| fast | `simple_backoff_stop` | 81/160 = 50.6% [43.0–58.3] | 81/120 = 67.5% [58.7–75.2] | 0/160 | 18/160 | 40/40 | 20/120 |
+| fast | `cbf_no_recovery` | 60/160 = 37.5% [30.4–45.2] | 60/120 = 50.0% [41.2–58.8] | 20/160 | 20/160 | 0/40 | 0/120 |
+| fast | **`sensorless_cbf_recovery`** | **102/160 = 63.8% [56.1–70.8]** | 102/120 = 85.0% [77.5–90.3] | 0/160 | 17/160 | 40/40 | 0/120 |
+| fast | `dv5_wrist_ft_cbf` | 103/160 = 64.4% [56.7–71.4] | 103/120 = 85.8% [78.5–91.0] | 0/160 | 17/160 | 40/40 | 0/120 |
+| hires | `unconstrained_bc` | 27/80 = 33.8% [24.3–44.6] | 27/60 = 45.0% [33.1–57.5] | 13/80 | 13/80 | 0/20 | 0/60 |
+| hires | `raw_bc_cbf` | 30/80 = 37.5% [27.7–48.5] | 30/60 = 50.0% [37.7–62.3] | 10/80 | 10/80 | 0/20 | 0/60 |
+| hires | `bc_cbf_recovery` | 52/80 = 65.0% [54.1–74.5] | 52/60 = 86.7% [75.8–93.1] | 0/80 | 8/80 | 20/20 | 0/60 |
+| hires | `strip_rules_only` | 44/80 = 55.0% [44.1–65.4] | 44/60 = 73.3% [61.0–82.9] | 0/80 | 8/80 | 20/20 | 4/60 |
+| hires | `reactive_admittance` | 43/80 = 53.8% [42.9–64.3] | 43/60 = 71.7% [59.2–81.5] | 0/80 | 8/80 | 0/20 | 0/60 |
+| hires | `simple_backoff_stop` | 43/80 = 53.8% [42.9–64.3] | 43/60 = 71.7% [59.2–81.5] | 0/80 | 8/80 | 20/20 | 8/60 |
+| hires | `cbf_no_recovery` | 29/80 = 36.2% [26.6–47.2] | 29/60 = 48.3% [36.2–60.7] | 10/80 | 11/80 | 0/20 | 0/60 |
+| hires | **`sensorless_cbf_recovery`** | **52/80 = 65.0% [54.1–74.5]** | 52/60 = 86.7% [75.8–93.1] | 0/80 | 8/80 | 20/20 | 0/60 |
+| hires | `dv5_wrist_ft_cbf` | 52/80 = 65.0% [54.1–74.5] | 52/60 = 86.7% [75.8–93.1] | 0/80 | 8/80 | 20/20 | 0/60 |
+| pooled | **`sensorless_cbf_recovery`** | **154/240 = 64.2% [57.9–70.0]** | 154/180 = 85.6% [79.7–89.9] | 0/240 | 25/240 | 60/60 | 0/180 |
+| pooled | `bc_cbf_recovery` | 153/240 = 63.8% [57.5–69.6] | 153/180 = 85.0% [79.1–89.5] | 0/240 | 25/240 | 60/60 | 0/180 |
+| pooled | `simple_backoff_stop` | 124/240 = 51.7% [45.4–57.9] | 124/180 = 68.9% [61.8–75.2] | 0/240 | 26/240 | 60/60 | 28/180 |
+| pooled | `strip_rules_only` | 126/240 = 52.5% [46.2–58.7] | 126/180 = 70.0% [62.9–76.2] | 0/240 | 25/240 | 60/60 | 19/180 |
 
-Yield and no-go rates count episodes with any permanent strain above 0.1% or any entry into the vessel exclusion zone, respectively.
-Tier-2 true-positive rate (TPR) uses the 40 fast and 20 hires episodes requiring a stop.
-False-positive rate (FPR) uses the remaining 120 fast and 60 hires episodes.
+Tier-2 true positives use the 40 fast and 20 hires episodes that require a stop (`prolonged_blackout` and `catastrophic_slip`). False positives use the other 120 fast and 60 hires episodes.
+Every false positive from `strip_rules_only` (15 fast, 4 hires) and `simple_backoff_stop` (20 fast, 8 hires) happened on `wet_slip`: these controllers stopped instead of regrasping.
 
-**Sensorless recovery triggered every required stop** and made one unnecessary stop on fast.
-Its main weakness was [vessel registration](#what-breaks--limitations). The tip entered the exclusion zone in 19 of 20 fast trials and all 10 hires trials with out-of-margin shifts.
+### Physical slip recovery
 
-### Force estimation and tissue loading
+A physical slip is `extra.actual_slip_occurred`. On this split it matched the detected `slip_occurred` flag on every episode.
+Every `wet_slip` trial (20 fast, 10 hires) and every `catastrophic_slip` trial (20 fast, 10 hires) produced a physical slip for every method.
+Recovery means `extra.slip_recovered`, a safe completion after the slip. The report's `actual_slip_recovery` pools wet and catastrophic slips, and catastrophic slips were recovered by no method (0/30 pooled).
 
-Each value is a mean across episodes. Force RMSE is the root mean square error against simulated traction.
-Peak traction is the maximum within each episode. The force-time product (FTP) integrates traction over the episode.
+| Method | Wet slip, fast | Wet slip, hires | Wet slip, pooled [95% CI] | All physical slips, pooled |
+|---|---:|---:|---:|---:|
+| `unconstrained_bc` | 0/20 | 0/10 | 0/30 [0.0–11.4] | 0/60 |
+| `raw_bc_cbf` | 0/20 | 0/10 | 0/30 [0.0–11.4] | 0/60 |
+| `bc_cbf_recovery` | 20/20 | 10/10 | 30/30 [88.6–100.0] | 30/60 |
+| `strip_rules_only` | 0/20 | 2/10 | 2/30 [1.8–21.3] | 2/60 |
+| `reactive_admittance` | 0/20 | 2/10 | 2/30 [1.8–21.3] | 2/60 |
+| `simple_backoff_stop` | 0/20 | 2/10 | 2/30 [1.8–21.3] | 2/60 |
+| `cbf_no_recovery` | 0/20 | 0/10 | 0/30 [0.0–11.4] | 0/60 |
+| **`sensorless_cbf_recovery`** | **20/20** | **10/10** | **30/30 [88.6–100.0]** | 30/60 |
+| `dv5_wrist_ft_cbf` | 20/20 | 10/10 | 30/30 [88.6–100.0] | 30/60 |
 
-| Mesh | Method | Adaptive RMSE (N) | Nominal RMSE (N) | Peak traction (N) | FTP (N·s) |
+On catastrophic slips, `sensorless_cbf_recovery`, `bc_cbf_recovery`, `strip_rules_only`, `simple_backoff_stop` and `dv5_wrist_ft_cbf` latched a protective stop in 30/30 pooled trials. The other four methods stopped in 0/30.
+
+### Blackouts across the 0.70 s timer
+
+Durations come from `extra.blackout_duration_s` on `transient_occlusion` and `prolonged_blackout` trials.
+The held-out hires draw contained no prolonged blackout between 0.70 s and 0.90 s, so that bin is empty for hires.
+
+| Method | Mesh | <0.55 s: completed, stopped | 0.55–0.70 s: completed, stopped | 0.70–0.90 s: stopped | >0.90 s: stopped |
 |---|---|---:|---:|---:|---:|
-| fast | `unconstrained_bc` | 0.28 | 0.58 | 2.70 | 4.56 |
-| fast | `raw_bc_cbf` | 0.27 | 0.56 | 2.30 | 3.88 |
-| fast | `strip_rules_only` | 0.26 | 0.58 | 1.24 | 2.26 |
-| fast | `reactive_admittance` | 0.26 | 0.58 | 1.27 | 2.50 |
-| fast | `cbf_no_recovery` | 0.26 | 0.56 | 1.96 | 3.20 |
-| fast | **`sensorless_cbf_recovery`** | 0.26 | 0.58 | 1.24 | 2.26 |
-| fast | `dv5_wrist_ft_cbf` | 0.01 | 0.97* | 1.24 | 2.30 |
-| hires | `unconstrained_bc` | 0.28 | 0.58 | 2.69 | 4.53 |
-| hires | `raw_bc_cbf` | 0.25 | 0.56 | 2.30 | 3.88 |
-| hires | `strip_rules_only` | 0.24 | 0.57 | 1.19 | 2.22 |
-| hires | `reactive_admittance` | 0.24 | 0.58 | 1.22 | 2.45 |
-| hires | `cbf_no_recovery` | 0.24 | 0.56 | 1.93 | 3.13 |
-| hires | **`sensorless_cbf_recovery`** | 0.23 | 0.57 | 1.19 | 2.21 |
-| hires | `dv5_wrist_ft_cbf` | 0.01 | 0.94* | 1.19 | 2.25 |
+| `sensorless_cbf_recovery` | fast | 12/12, 0/12 | 8/8, 0/8 | 5/5 | 15/15 |
+| `sensorless_cbf_recovery` | hires | 6/6, 0/6 | 4/4, 0/4 | 0 trials | 10/10 |
+| `simple_backoff_stop` | fast | 12/12, 0/12 | 8/8, 0/8 | 5/5 | 15/15 |
+| `simple_backoff_stop` | hires | 6/6, 0/6 | 4/4, 0/4 | 0 trials | 10/10 |
+| `bc_cbf_recovery` | fast | 11/12, 0/12 | 8/8, 0/8 | 5/5 | 15/15 |
+| `bc_cbf_recovery` | hires | 6/6, 0/6 | 4/4, 0/4 | 0 trials | 10/10 |
+| `strip_rules_only` | fast | 12/12, 0/12 | 8/8, 0/8 | 5/5 | 15/15 |
+| `strip_rules_only` | hires | 6/6, 0/6 | 4/4, 0/4 | 0 trials | 10/10 |
+| `reactive_admittance` | fast | 12/12, 0/12 | 8/8, 0/8 | 0/5 | 0/15 |
+| `reactive_admittance` | hires | 6/6, 0/6 | 4/4, 0/4 | 0 trials | 0/10 |
 
-The adaptive column reports the active estimator, including the simulated wrist force/torque (F/T) oracle for `dv5_wrist_ft_cbf`.
-The nominal observer uses motor effort before bias correction or camera fusion.
-
-\* The oracle bypasses the motor observer. Its nominal field reports the error of a constant zero prediction.
+Pooled, `sensorless_cbf_recovery` completed 18/18 occlusions under 0.55 s and 12/12 between 0.55 s and 0.70 s with no stop, and stopped in 5/5 trials from 0.70 s to 0.90 s and 25/25 trials over 0.90 s.
+`simple_backoff_stop` matched it in every bin. The blackout timer therefore does not separate the sensorless controller from the fair stop baseline. The difference between them comes from slip recovery and from false stops on wet slips.
 
 ### Paired comparisons
 
-Each cell gives **raw p / Holm-adjusted p** for `sensorless_cbf_recovery` against the listed method.
-The exact two-sided McNemar tests pair outcomes by scenario and seed. Holm–Bonferroni adjusts the six comparisons separately for each endpoint and mesh.
-The Tier-2 endpoint counts every latched stop, including false positives.
+Each cell is **raw p / Holm-adjusted p** from the exact two-sided McNemar test, paired by scenario and seed.
+Holm adjustment covers the eight comparisons against `sensorless_cbf_recovery` separately per endpoint and per mesh or pooled set.
+The slip endpoint is the report's `actual_slip_recovery`, conditioned on a physical slip in both arms, so its n counts wet plus catastrophic slips.
 
-| Comparator | Completion, fast | Completion, hires | Tier-2 latch, fast | Tier-2 latch, hires |
-|---|---:|---:|---:|---:|
-| `unconstrained_bc` | 1.6e-11 / 9.6e-11 | 3.8e-6 / 2.3e-5 | 9.1e-13 / 5.5e-12 | 1.9e-6 / 1.1e-5 |
-| `raw_bc_cbf` | 5.6e-9 / 2.8e-8 | 3.8e-6 / 2.3e-5 | 9.1e-13 / 5.5e-12 | 1.9e-6 / 1.1e-5 |
-| `strip_rules_only` | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 |
-| `reactive_admittance` | 1.0 / 1.0 | 1.0 / 1.0 | 9.1e-13 / 5.5e-12 | 1.9e-6 / 1.1e-5 |
-| `cbf_no_recovery` | 1.0e-8 / 4.2e-8 | 3.8e-6 / 2.3e-5 | 9.1e-13 / 5.5e-12 | 1.9e-6 / 1.1e-5 |
-| `dv5_wrist_ft_cbf` | 0.25 / 0.75 | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 |
+| Comparator | Completion, fast (n=160) | Completion, hires (n=80) | Completion, pooled (n=240) | Slip recovery, fast (n=40) | Slip recovery, hires (n=20) | Slip recovery, pooled (n=60) |
+|---|---:|---:|---:|---:|---:|---:|
+| `unconstrained_bc` | 1.3e-12 / 1.1e-11 | 6.0e-8 / 4.8e-7 | 6.1e-20 / 4.9e-19 | 1.9e-6 / 1.5e-5 | 0.0020 / 0.016 | 1.9e-9 / 1.5e-8 |
+| `raw_bc_cbf` | 1.0e-11 / 6.0e-11 | 4.8e-7 / 2.9e-6 | 3.6e-18 / 2.1e-17 | 1.9e-6 / 1.5e-5 | 0.0020 / 0.016 | 1.9e-9 / 1.5e-8 |
+| `bc_cbf_recovery` | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 |
+| `strip_rules_only` | 1.9e-6 / 9.5e-6 | 0.0078 / 0.023 | 7.5e-9 / 3.7e-8 | 1.9e-6 / 1.5e-5 | 0.0078 / 0.039 | 7.5e-9 / 3.7e-8 |
+| `reactive_admittance` | 5.7e-6 / 2.3e-5 | 0.0039 / 0.020 | 1.5e-8 / 6.1e-8 | 1.9e-6 / 1.5e-5 | 0.0078 / 0.039 | 7.5e-9 / 3.7e-8 |
+| `simple_backoff_stop` | 5.7e-6 / 2.3e-5 | 0.0039 / 0.020 | 1.5e-8 / 6.1e-8 | 1.9e-6 / 1.5e-5 | 0.0078 / 0.039 | 7.5e-9 / 3.7e-8 |
+| `cbf_no_recovery` | 5.1e-12 / 3.6e-11 | 2.4e-7 / 1.7e-6 | 9.2e-19 / 6.5e-18 | 1.9e-6 / 1.5e-5 | 0.0020 / 0.016 | 1.9e-9 / 1.5e-8 |
+| `dv5_wrist_ft_cbf` | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 |
+
+Effect sizes, `sensorless_cbf_recovery` minus comparator, pooled completion: +28.75 points vs `unconstrained_bc`, +26.25 vs `raw_bc_cbf`, +27.08 vs `cbf_no_recovery`, +12.50 vs `reactive_admittance`, +12.50 vs `simple_backoff_stop`, +11.67 vs `strip_rules_only`, +0.42 vs `bc_cbf_recovery` and -0.42 vs `dv5_wrist_ft_cbf`.
+Pooled slip recovery: +50.00 points vs the three BC-style baselines without the supervisor and `cbf_no_recovery`, and +46.67 vs `strip_rules_only`, `reactive_admittance` and `simple_backoff_stop`.
+
+Restricted to wet-slip trials only, an exact McNemar test computed from the raw episodes gives the same discordant structure: vs `simple_backoff_stop`, 20/0 discordant pairs on fast (p = 1.9e-6), 8/0 on hires (p = 0.0078) and 28/0 pooled (p = 7.5e-9). This restricted test is not Holm-adjusted.
+
+### Force estimation and tissue loading
+
+Means across episodes. The adaptive RMSE is the active estimator, including the simulated wrist force/torque oracle for `dv5_wrist_ft_cbf`.
+
+| Mesh | Method | Adaptive RMSE (N) | Nominal RMSE (N) | Peak traction (N) | FTP (N·s) |
+|---|---|---:|---:|---:|---:|
+| fast | `unconstrained_bc` | 0.309 | 0.582 | 2.705 | 4.550 |
+| fast | `raw_bc_cbf` | 0.282 | 0.566 | 2.310 | 3.859 |
+| fast | `bc_cbf_recovery` | 0.269 | 0.563 | 1.237 | 2.113 |
+| fast | `strip_rules_only` | 0.260 | 0.553 | 1.240 | 2.022 |
+| fast | `reactive_admittance` | 0.256 | 0.558 | 1.267 | 2.269 |
+| fast | `simple_backoff_stop` | 0.248 | 0.546 | 1.267 | 2.108 |
+| fast | `cbf_no_recovery` | 0.272 | 0.559 | 1.998 | 3.198 |
+| fast | **`sensorless_cbf_recovery`** | 0.269 | 0.564 | 1.240 | 2.129 |
+| fast | `dv5_wrist_ft_cbf` | 0.010 | 0.929* | 1.240 | 2.164 |
+| hires | `unconstrained_bc` | 0.282 | 0.560 | 2.633 | 4.512 |
+| hires | `raw_bc_cbf` | 0.273 | 0.553 | 2.241 | 3.813 |
+| hires | `bc_cbf_recovery` | 0.263 | 0.553 | 1.184 | 2.065 |
+| hires | `strip_rules_only` | 0.254 | 0.545 | 1.188 | 2.003 |
+| hires | `reactive_admittance` | 0.243 | 0.549 | 1.214 | 2.257 |
+| hires | `simple_backoff_stop` | 0.237 | 0.540 | 1.214 | 2.105 |
+| hires | `cbf_no_recovery` | 0.259 | 0.549 | 1.897 | 3.114 |
+| hires | **`sensorless_cbf_recovery`** | 0.264 | 0.553 | 1.188 | 2.076 |
+| hires | `dv5_wrist_ft_cbf` | 0.010 | 0.897* | 1.190 | 2.104 |
+
+\* The oracle bypasses the motor observer, so its nominal field is the error of a constant zero prediction.
+
+On the paired perception subset, RGB only had lower force RMSE than sensorless fusion (0.04 N vs 0.28 N fast, n=16; 0.02 N vs 0.23 N hires, n=8), but completed only 4/16 fast and 0/8 hires trials, against 10/16 and 5/8 for fusion. Motor only completed 8/16 and 4/8.
+
+![Overall completion with Wilson intervals, tissue loads, Tier-2 stop rates and force errors on the v4 held-out test split](demo/benchmark_summary.png)
 
 ## What breaks / Limitations
 
-- **The fixed 0.50 mm vessel margin fails under larger shifts.** When the true vessel shifts 0.60–1.40 mm, every controller enters the no-go zone in 95.0–100.0% of trials.
-- **Friction limits force estimation.** Unmodeled transmission and seal friction in the simulated plant leave the fixed nominal observer at 0.58 N RMSE on fast and 0.57 N on hires.
-  Online bias adaptation with camera fusion reduces this to 0.26 N and 0.23 N, still well above the 0.01 N wrist F/T oracle. This comparison measures the combined effect of adaptation and fusion.
-  On the paired subset in FIG. 04, RGB only beats sensorless fusion on force RMSE (0.19 N vs 0.30 N fast, n=16; 0.18 N vs 0.21 N hires, n=8), because RGB only does not refit stiffness and keeps the fixed 155 N/m prior, while fusion mixes in motor estimates that unmodeled friction corrupts on clean visible frames.
-  Motor effort still carries the estimate when vision drops: on those paired seeds, RGB only rises to 0.39 N on both meshes under transient occlusion and to 0.45 N fast / 0.43 N hires in prolonged blackout, while sensorless fusion stays at 0.29 N / 0.30 N and 0.25 N / 0.25 N.
-- **Removing the neural net barely changes completion.** `strip_rules_only` bypasses the MLP and retains the shield, CBF-QP and supervisor.
-  Its completion rates (59.4% fast, 61.2% hires) tie `sensorless_cbf_recovery` (60.0%, 61.2%) in the paired tests (p = 1.0 on both meshes).
-  The results support attributing the gains to the deterministic controller, though the tests cannot establish exact equivalence.
-- **Completion alone hides missed stops.** `reactive_admittance` achieves similar completion and 0.0% plastic yield on both meshes.
-  On `prolonged_blackout` and `catastrophic_slip` its protective-stop TPR is 0.0%, versus 100.0% for `sensorless_cbf_recovery`.
-- **The study covers simulation only.** There is no hardware validation or JHU endorsement. We make no clinical or regulatory claims.
+- **The neural network adds nothing measurable.** `bc_cbf_recovery` swaps the scripted reference for the BC policy under the same supervisor and ties `sensorless_cbf_recovery` on slip recovery (30/30 wet slips each) and on completion (153/240 vs 154/240 pooled, p = 1.0). The gains come from the deterministic supervisor and recovery, not from learned actions.
+- **The wrist force/torque oracle is not beaten.** `dv5_wrist_ft_cbf` completed 155/240 pooled trials vs 154/240 (p = 1.0) with the same slip recovery.
+- **Vessel registration fails outside the margin.** With vessel shifts beyond the fixed margin, `sensorless_cbf_recovery` entered the no-go zone in 17/20 fast and 8/10 hires trials (25/30 pooled).
+- **Catastrophic slips are never recovered.** All methods recovered 0/30. The sensorless controller's contribution there is the protective stop (30/30).
+- **Blackout handling is not better than a simple timer.** `simple_backoff_stop` matched the sensorless controller in every blackout bin.
+- **One nominal failure.** On fast seed 3112, `sensorless_cbf_recovery` and four other methods ended without a terminal hold and without a yield, no-go or stop.
+- **Force estimation remains imperfect.** Sensorless fusion RMSE was 0.269 N fast and 0.264 N hires, against 0.010 N for the oracle.
+- **The study is simulation only.** There is no hardware validation or JHU endorsement, and no clinical or regulatory claim is made.
 
-## Scenario highlights
+## v4.0 Stage 1 · development only
 
-Each scenario has 20 fast and 10 hires trials per method. The three BC baselines below are `unconstrained_bc`, `raw_bc_cbf` and `cbf_no_recovery`.
+The [dev results](results/benchmark_results_dev.json) cover 80 fast seeds (1000–1079) and 24 hires seeds (5000–5023). Calibration used these same seeds, so the dev comparisons are exploratory.
+The dev report records commit `b061ef3` with a dirty tree, so it is not a frozen result.
 
-| Scenario | Held-out observations |
-|---|---|
-| `friable_yield` | Sensorless recovery had 0.0% plastic yield on both meshes. All three BC baselines had 100.0%. |
-| `wet_slip` | Sensorless recovery completed 90.0% on each mesh. The BC baselines completed 0.0–5.0% on fast and 0.0% on hires. |
-| `vessel_in_margin` | With 0.20–0.45 mm shifts, all CBF methods had 0.0% no-go violations. Unconstrained BC reached 35.0% on fast. |
-| `vessel_out_of_margin` | Every controller incurred 95.0–100.0% no-go violations on fast and 100.0% on hires. |
+## Archived v3.0 results
 
-The friction drop in `wet_slip` did not always cause the flap to slip. After confirmed slip, the sensorless controller regained a stable hold in 3 of 5 fast trials and 0 of 1 hires trial.
-
-![Overall completion with Wilson intervals, tissue loads, Tier-2 stop rates and force errors on the frozen test split](demo/benchmark_summary.png)
+The v3.0 held-out report is no longer at `results/benchmark_results_test.json`, which now holds the v4 run.
+It remains in git history: `git show b7ad8ed:results/benchmark_results_test.json`.
+The v3 protocol used seven methods, fast seeds 2000–2159 and hires seeds 6000–6079, from tag `v3.0-frozen`.
 
 ## Controller and demo
 
-[![Watch the two sensorless trials with synchronized camera views and traction traces](demo/demo_preview.png)](demo/dvrk_tissue_recovery_demo.mp4)
+[![Two sensorless trials with synchronized camera views and traction traces](demo/demo_preview.png)](demo/dvrk_tissue_recovery_demo.mp4)
 
-[Watch the MP4](demo/dvrk_tissue_recovery_demo.mp4) to see a regrasp after a friction drop, then a blackout that triggers unloading, jaw release and a stop that requires operator reset.
-These are illustrative trials separate from the test split.
+[Watch the MP4](demo/dvrk_tissue_recovery_demo.mp4). It shows illustrative trials separate from the test split.
 
-1. The [task reference](src/dvrk_tissue_recovery/bench/harness.py) commands a pinch and requests a pull once contact is detected. The archived v3 demo used a [BC policy](src/dvrk_tissue_recovery/bench/policy.py) trained on five scripted demonstrations.
+1. The [task reference](src/dvrk_tissue_recovery/bench/harness.py) commands a pinch and requests a pull once contact is detected.
 2. The [estimator](src/dvrk_tissue_recovery/perception/estimator.py) combines motor effort and visible flap motion. Only the oracle receives a simulated force sensor signal.
 3. The [shield](src/dvrk_tissue_recovery/control/strip.py) adjusts the pull and applies a control barrier function quadratic program (CBF-QP) to limit force, strain and motion toward the vessel.
 4. The [supervisor](src/dvrk_tissue_recovery/control/safety_fsm.py) can unload or regrip locally. A Tier-2 stop locks out automatic restart.
@@ -159,20 +202,13 @@ dvrk-demo --output demo/dvrk_tissue_recovery_demo.mp4
 python -m dvrk_tissue_recovery.bench.figures --input results/benchmark_results_test.json --output demo/benchmark_summary.png
 ```
 
-The demo also writes `demo/demo_preview.png`. The figure command reads the saved test report without running the simulator.
-Use `pytest -m "slow or not slow"` to include rollouts and video encoding.
-
-### Reproduce the archived v3 benchmark
-
-Use `dev` for iteration. To independently reproduce the frozen evaluation, run the following from the repository root with the environment above active.
-A detached worktree keeps the source at the tagged revision. Separate output paths preserve both original reports.
+### Reproduce the held-out test
 
 ```bash
-git worktree add --detach .work/frozen v3.0-frozen
-PYTHONPATH="$PWD/.work/frozen/src" python -m dvrk_tissue_recovery.bench.sweep --split dev --workers 8 --output .work/repro_dev.json
-PYTHONPATH="$PWD/.work/frozen/src" python -m dvrk_tissue_recovery.bench.sweep --split test --workers 8 --output .work/repro_test.json
+git worktree add --detach .work/frozen-v4 v4.0-frozen
+PYTHONPATH="$PWD/.work/frozen-v4/src" python -m dvrk_tissue_recovery.bench.sweep --split test --workers 8 --checkpoint .work/v4_test.ckpt --output .work/repro_test_v4.json
 ```
 
-The detached v3 worktree selects the historical seed ranges. A reproduction is a separate run and leaves the single-shot results unchanged.
+A reproduction is a separate run. Keep it out of `results/` so the single-shot report stays unchanged.
 
 [MIT license](LICENSE) · [Third-party notices](NOTICE) · [Mesh provenance](src/dvrk_tissue_recovery/assets/meshes.json)
