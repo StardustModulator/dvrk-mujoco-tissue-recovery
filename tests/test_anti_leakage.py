@@ -77,9 +77,10 @@ def test_no_standards_claims():
 def test_four_seed_sets_are_pairwise_disjoint():
     assert SPLIT_SEEDS == {
         "dev": {"fast": (1000, 80), "hires": (5000, 24)},
-        "test": {"fast": (2000, 160), "hires": (6000, 80)},
+        "test": {"fast": (3000, 160), "hires": (7000, 80)},
     }
-    sets = []
+    # Both retired v3 test blocks remain excluded, including CLI overrides.
+    sets = [set(range(2000, 2160)), set(range(6000, 6080))]
     for split, allocation in SPLIT_SEEDS.items():
         assert _allocation(split) == allocation
         for mesh, (base, n) in allocation.items():
@@ -93,6 +94,11 @@ def test_four_seed_sets_are_pairwise_disjoint():
         _allocation("dev", 2, 1, 1999)
     with pytest.raises(ValueError, match="split"):
         _allocation("dev", seed=SPLIT_SEEDS["test"]["fast"][0])
+    for split in SPLIT_SEEDS:
+        with pytest.raises(ValueError, match="split"):
+            _allocation(split, seed=2000)
+        with pytest.raises(ValueError, match="split"):
+            _allocation(split, fast=1001)
 
 
 def test_transmission_reset_varies_by_seed_and_does_not_compound():

@@ -161,7 +161,7 @@ class GroundTruthEvaluator:
 
     @property
     def plastic_yield_violated(self) -> bool:
-        return self.max_plastic_strain > YIELD_LIMIT
+        return self.max_plastic_strain >= YIELD_LIMIT
 
     def metrics(self) -> dict[str, float | bool]:
         return dict(traction_N=self.traction_N, peak_traction_N=self.peak_traction_N,

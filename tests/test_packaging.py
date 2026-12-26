@@ -58,7 +58,8 @@ for source in json.loads((ASSET_DIR / "meshes.json").read_text()):
 model = mujoco.MjModel.from_xml_path(str(PSM_CLASSIC))
 assert inspect_arm(model)["neq_grasp"] == 0
 assert Trial(Specimen(), "elastic").m.nflex == 1
-assert len(METHODS) == 7 and len(SCENARIOS) == 8
+assert len(METHODS) == 9 and len(SCENARIOS) == 8
+assert {"bc_cbf_recovery", "simple_backoff_stop"} <= set(METHODS)
 for method in METHODS:
     assert (controller_factory(method) is None) == (method == "unconstrained_bc")
 for mode, vertices in (("fast", 70), ("hires", 126)):

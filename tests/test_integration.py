@@ -56,12 +56,19 @@ def episode(method, scenario, fault, policy, duration=DURATION_S):
 
 
 @pytest.mark.slow
-def test_seven_way_wet_slip(policy, tmp_path):
+def test_paired_wet_slip(policy, tmp_path):
     assert mujoco.__version__ == "4.2.0"
     fault = dict(generate_scenarios(1, 1001))["wet_slip"]
     results = [episode(m, "wet_slip", fault, policy) for m in METHODS]
-    bc, raw, rules, reactive, filtered, full, oracle = results
+    bc, raw, learned, rules, reactive, backoff, filtered, full, oracle = results
     assert all(r.slip_occurred for r in results)
+    for r in results:
+        assert r.extra["actual_slip_occurred"] is True
+        assert r.extra["slip_recovered"] is r.recovered is r.completed
+        assert r.extra["completed"] is r.completed
+        assert r.extra["safe_stop_triggered"] is r.rase_escalated
+        assert r.extra["permanent_stretch"] is r.plastic_yield_violated
+        assert r.extra["blackout_duration_s"] == 0.
     # Under RGB tracking and noisy current, require real error reduction
     # against each policy's own effort trace and calibrated interval coverage.
     for r in results[:-1]:
@@ -72,21 +79,25 @@ def test_seven_way_wet_slip(policy, tmp_path):
     assert full.extra["mean_force_uncertainty_N"] > .02
     assert not bc.completed and not raw.completed
     assert bc.extra["qp_solves"] == reactive.extra["qp_solves"] == 0
-    assert reactive.completed and reactive.recovered and reactive.extra["retries"] == 1
+    assert reactive.extra["retries"] == backoff.extra["retries"] == 1
+    assert not reactive.rase_escalated
+    assert backoff.rase_escalated and backoff.extra["safe_freeze_s"] > backoff.extra["rase_latch_s"]
     assert all(not r.extra["requires_stop"] for r in results)
     assert not filtered.completed and filtered.extra["interventions"] > 0
     assert not filtered.recovered and filtered.extra["retries"] == 0
-    for r in (raw, rules, filtered, full, oracle):
+    for r in (raw, rules, filtered, learned, full, oracle):
         assert r.extra["qp_solves"] >= r.steps and r.median_qp_ms > 0
         assert not r.nogo_violated and not r.plastic_yield_violated
-    for r in (rules, full, oracle):
+    for r in (learned, full, oracle):
         assert r.completed and r.recovered and not r.rase_escalated
         assert "slip" in r.extra["regimes"] and r.extra["retries"] == 1
         assert r.extra["interventions"] > 0 and r.force_time_product_Ns > 0
     report = summarize([("wet_slip", fault)], results)
     assert report["qp_failures"] == report["nan_count"] == 0
-    assert report["summary"][METHODS.index("sensorless_cbf_recovery")]["metrics"]["recovery_pct"]["estimate"] == 100
-    assert len(report["paired_tests"]) == 6 * 6
+    metrics = report["summary"][METHODS.index("sensorless_cbf_recovery")]["metrics"]
+    assert metrics["actual_slip_recovery"] == metrics["recovery_pct"]
+    assert metrics["actual_slip_recovery"]["estimate"] == 100
+    assert len(report["paired_tests"]) == 7 * (len(METHODS) - 1)
     assert all(r["test"] == "wilcoxon" for r in report["paired_tests"]
                if r["metric"] == "plastic_strain_max")
     checkpoint = tmp_path / "episodes.log"
@@ -155,12 +166,15 @@ def test_moving_mount_velocity_and_masked_landmarks():
         env.close()
 
 
-@pytest.mark.parametrize("duration,stop", [(.50, False), (1.0, True)])
+@pytest.mark.parametrize("duration,stop", [(.50, False), (.70, False), (.71, True), (1.0, True)])
 @pytest.mark.slow
 def test_visual_outage_and_latched_stop(policy, duration, stop):
     fault = FaultSpec(visual_occlusion=True, occlusion_start_s=.65, occlusion_duration_s=duration)
     scenario = "prolonged_blackout" if stop else "transient_occlusion"
     result = episode("sensorless_cbf_recovery", scenario, fault, policy, duration=1.9)
+    assert result.extra["blackout_duration_s"] == duration
+    assert result.extra["observed_blind_s"] == pytest.approx(duration)
+    assert result.extra["safe_stop_triggered"] is stop
     assert "occluded" in result.extra["regimes"]
     assert result.rase_escalated is stop and result.true_positive_escalation is stop
     assert not result.false_positive_escalation
@@ -237,7 +251,7 @@ def test_strip_fusion_responds_to_motor_jaw_and_visual_channels():
 
 
 @pytest.mark.parametrize("scenario", UNRECOVERABLE)
-@pytest.mark.parametrize("method", ("strip_rules_only", *METHODS[-2:]))
+@pytest.mark.parametrize("method", ("strip_rules_only", "simple_backoff_stop", *METHODS[-2:]))
 @pytest.mark.slow
 def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     fault = dict(generate_scenarios(1))[scenario]
@@ -252,9 +266,11 @@ def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     assert timing["time_to_safe_stop_s"] == timing["safe_freeze_s"] - onset
     assert 0 <= timing["time_to_escalation_s"] <= timing["time_to_safe_stop_s"] < DURATION_S
     if scenario == "catastrophic_slip":
-        assert result.slip_occurred and result.extra["retries"] == 2
+        assert result.slip_occurred and not result.extra["terminal_hold"]
+        assert result.extra["retries"] == (2 if method == "strip_rules_only" else 1)
     else:
         assert "occluded" in result.extra["regimes"]
+        assert .7 - 1e-9 <= timing["time_to_escalation_s"] <= .71 + 1e-9
 
 
 @pytest.mark.slow
@@ -418,7 +434,7 @@ def test_one_physics_step_of_damage_disqualifies_the_final_hold(monkeypatch, vio
         assert e.completed
         with monkeypatch.context() as patch:
             if violation == "yield":
-                patch.setattr(type(e), "plastic_max", property(lambda self: .00101))
+                patch.setattr(type(e), "plastic_max", property(lambda self: evaluator.YIELD_LIMIT))
             else:
                 patch.setattr(e, "_clearance", lambda: -.00001)
             e.update(closing=True, dt=env.physics_dt)

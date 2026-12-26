@@ -12,15 +12,25 @@ from pathlib import Path
 from .ink import BLUE, CARD, GREEN, INK, MUTED, RULE, RUST, TINT, Sheet
 
 DEFAULT_INPUT = Path("results/benchmark_results_test.json")
-FROZEN_SHA = "61f7693d788e45e6b406a77c786ebdc35345acb4"
+# Clean, tagged held-out runs that may carry the FROZEN header badge.
+FROZEN_TAGS = {
+    "61f7693d788e45e6b406a77c786ebdc35345acb4": "v3.0-frozen",
+    "e3474931d0da2f822c3ecf102bdd472ab7e43b91": "v4.0-frozen",
+}
+V4_FROZEN_SHA = "e3474931d0da2f822c3ecf102bdd472ab7e43b91"
+# Comparators that kept the original direct regrasp (staged_regrasp=False or the
+# reactive 1.4 mm bite with no clearance) in the v4 held-out run.
+DIRECT_REGRASP = {"strip_rules_only", "reactive_admittance", "simple_backoff_stop"}
 SENSORLESS = "sensorless_cbf_recovery"
 ORACLE = "dv5_wrist_ft_cbf"
 LEGACY_ORACLE = "oracle_dv5_cbf_recovery"
 METHODS = {
     "unconstrained_bc": "Unconstrained BC",
     "raw_bc_cbf": "Raw BC + CBF",
+    "bc_cbf_recovery": "BC + CBF recovery",
     "strip_rules_only": "Rules only + CBF",
     "reactive_admittance": "Reactive admittance",
+    "simple_backoff_stop": "Backoff + stop",
     "cbf_no_recovery": "CBF without recovery",
     SENSORLESS: "Sensorless recovery",
     ORACLE: "DV5 wrist F/T + CBF",
@@ -73,18 +83,26 @@ def _interval(metric):
 
 
 def _method_labels(p, x, rows):
+    half = min(20, (PLOT_BOTTOM - PLOT_TOP) // (2 * len(rows)))
     for method, name, y in rows:
         if method == SENSORLESS:
-            p.box(x+11, y-20, x+WIDTH-11, y+20, TINT[BLUE], None)
+            p.box(x+11, y-half, x+WIDTH-11, y+half, TINT[BLUE], None)
         p.text(x+26, y, name, 20, BLUE if method == SENSORLESS else INK,
                bold=method == SENSORLESS)
 
 
-def _completion(p, summary, confidence):
+def _completion(p, summary, confidence, report):
     x = LEFT
-    _panel(p, x, 122, 1, "crosshair", "Overall completion",
-           f"Protective stops count as incomplete. Whiskers show {confidence} intervals.", 628)
     rows = _method_rows(summary)
+    direct = (report.get("frozen_commit_sha") == V4_FROZEN_SHA
+              and any(method in DIRECT_REGRASP for method, _, _ in rows))
+    caption = f"Protective stops count as incomplete. Whiskers show {confidence} intervals."
+    if direct:
+        caption = (f"Protective stops count as incomplete. {confidence} whiskers."
+                   " * = direct regrasp.")
+    _panel(p, x, 122, 1, "crosshair", "Overall completion", caption, 628)
+    rows = [(method, f"{name} *" if direct and method in DIRECT_REGRASP else name, y)
+            for method, name, y in rows]
     _method_labels(p, x, rows)
     left, right = x+291, x+621
     for v in range(0, 101, 25):
@@ -144,12 +162,16 @@ def _loads(p, summary):
         p.mono(right, 610, f"{maximum:.2f}", 16, anchor="rm")
 
 
-def _rate(p, right, y, metric, color):
+def _rate(p, right, y, metric, color, *, compact=False):
     values = _interval(metric)
     if values is None:
         p.mono(right, y, "No cases", 18, MUTED, anchor="rm")
         return
     value, lo, hi = values
+    if compact:
+        p.mono(right, y, f"{value:.1f}% [{lo:.1f}, {hi:.1f}] n={metric['n']}",
+               14, color, bold=True, anchor="rm")
+        return
     p.mono(right, y-10, f"{value:.1f}%  (n={metric['n']})", 18, color, bold=True, anchor="rm")
     p.mono(right, y+10, f"[{lo:.1f}, {hi:.1f}]", 16, MUTED, anchor="rm")
 
@@ -162,8 +184,9 @@ def _rase(p, summary, confidence):
                       (x+583, "TPR / Stop required"), (x+829, "FPR / No stop required")):
         p.text(pos, 782, name, 18, bold=True, anchor="rm" if pos > x+300 else "lm")
     supervised = [(method, name) for method, name, _ in _method_rows(summary)
-                  if method in ("strip_rules_only", SENSORLESS, ORACLE, LEGACY_ORACLE)]
-    spacing = 47 if len(supervised) == 3 else 70
+                  if method in ("strip_rules_only", "bc_cbf_recovery", "simple_backoff_stop",
+                                SENSORLESS, ORACLE, LEGACY_ORACLE)]
+    spacing = 141 // len(supervised)
     for i, (method, name) in enumerate(supervised):
         top = 802 + 2*i*spacing
         p.line([(x+26, top), (x+WIDTH-26, top)], RULE, 1)
@@ -173,8 +196,8 @@ def _rase(p, summary, confidence):
             y = top + spacing // 2 + spacing*j
             row = summary[mesh][method]
             p.mono(x+267, y, ("Fast", "Hi-res")[j], 18, color, bold=True)
-            _rate(p, x+583, y, row["escalation_tpr_pct"], GREEN)
-            _rate(p, x+829, y, row["escalation_fpr_pct"], RUST)
+            _rate(p, x+583, y, row["escalation_tpr_pct"], GREEN, compact=spacing < 42)
+            _rate(p, x+829, y, row["escalation_fpr_pct"], RUST, compact=spacing < 42)
 
 
 def _perception(report, summary):
@@ -219,9 +242,12 @@ def _error_table(p, rows, title, top, spacing):
 
 
 def _errors(p, report, summary, confidence):
-    _panel(p, RIGHT, 650, 4, "layers", "Force estimation error",
-           f"Mean episode RMSE (N) with {confidence} bootstrap intervals.", 1088)
     rows, paired = _perception(report, summary)
+    caption = f"Mean episode RMSE (N) with {confidence} bootstrap intervals."
+    if paired and any("RGB only" in rows[mesh] for mesh in rows):
+        caption = ("RMSE (N). RGB only: fixed 155 N/m prior, no RLS updates;"
+                   " 0 N on vision dropout.")
+    _panel(p, RIGHT, 650, 4, "layers", "Force estimation error", caption, 1088)
     if paired and "nominal_force_rmse_N" in summary["fast"][SENSORLESS]:
         full = {mesh: {
             "Nominal observer": methods[SENSORLESS]["nominal_force_rmse_N"],
@@ -236,9 +262,10 @@ def _errors(p, report, summary, confidence):
 
 def _split_label(report):
     """Only identify the clean, tagged test run as frozen."""
-    if (report.get("split") == "test" and report.get("frozen_commit_sha") == FROZEN_SHA
-            and report.get("git_dirty") is False):
-        return f"FROZEN TEST SPLIT (v3.0-frozen, {FROZEN_SHA[:7]})"
+    sha = report.get("frozen_commit_sha")
+    tag = FROZEN_TAGS.get(sha)
+    if report.get("split") == "test" and tag and report.get("git_dirty") is False:
+        return f"FROZEN TEST SPLIT ({tag}, {sha[:7]})"
     return f"{report['split'].upper()} SPLIT" if "split" in report else "ARCHIVED BENCHMARK"
 
 
@@ -272,7 +299,7 @@ def render_summary(report, output, *, source=DEFAULT_INPUT.name):
         if first is not None:
             p.mono(x+20, 78, f"Seeds {first}–{first+count-1}", 18, INK)
     rates = confidence + (" Wilson" if "Wilson" in report.get("intervals", "") else " exact")
-    _completion(p, summary, rates)
+    _completion(p, summary, rates, report)
     _loads(p, summary)
     _rase(p, summary, rates)
     _errors(p, report, summary, confidence)

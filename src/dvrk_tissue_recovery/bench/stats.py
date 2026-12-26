@@ -104,22 +104,34 @@ def paired_tests(episodes: Iterable[EpisodeMetrics], comparisons) -> list[dict]:
         raise ValueError("Unmatched scenario/seed pairs")
 
     tests = []
-    for metric in ("completed", "rase_escalated", "peak_traction_N",
+    for metric in ("completed", "actual_slip_recovery", "rase_escalated", "peak_traction_N",
                    "force_time_product_Ns", "plastic_strain_max", "force_rmse_N"):
-        field = "max_plastic_strain" if metric == "plastic_strain_max" else metric
-        binary = metric in ("completed", "rase_escalated")
+        field = {"plastic_strain_max": "max_plastic_strain",
+                 "actual_slip_recovery": "recovered"}.get(metric, metric)
+        binary = metric in ("completed", "actual_slip_recovery", "rase_escalated")
         values = {method: np.array([getattr(groups[method][k], field) for k in keys], dtype=float)
                   for method in methods}
         family = []
         for a, b in comparisons:
             x, y = values[a], values[b]
+            if metric == "actual_slip_recovery":
+                # Slip is a post-action event. Only common physical slips
+                # are pairs. Marginal rates retain each arm's own denominator.
+                both = [groups[a][k].slip_occurred and groups[b][k].slip_occurred for k in keys]
+                x, y = x[both], y[both]
+                if not len(x):
+                    family.append(dict(metric=metric, method_a=a, method_b=b, test="mcnemar",
+                                       n=0, pvalue=None, mean_difference=_interval([])))
+                    continue
             result = paired_wilcoxon_or_mcnemar(x, y, binary=binary)
             delta = (x - y) * (100 if binary else 1)
             family.append(dict(metric=metric, method_a=a, method_b=b, **result,
                                mean_difference=_interval(delta)))
-        adjusted = holm_bonferroni([row["pvalue"] for row in family])
+        # Keep empty comparisons in the planned family without reporting
+        # an invented p-value for an unobserved endpoint.
+        adjusted = holm_bonferroni([row["pvalue"] if row["n"] else 1. for row in family])
         for row, p in zip(family, adjusted, strict=True):
-            row.update(pvalue_holm=p, significant_holm=p <= .05)
+            row.update(pvalue_holm=p if row["n"] else None, significant_holm=p <= .05)
         tests.extend(family)
     return tests
 
@@ -134,7 +146,7 @@ COLUMNS = {
     "force_time_product_Ns": "Force-Time Product (N*s)",
     "nogo_pct": "No-go violation (%)",
     "slip_pct": "Slip (%)",
-    "recovery_pct": "Recovery (%)",
+    "actual_slip_recovery": "Recovered among physical slips (%)",
     "rase_pct": "RASE stop (%)",
     "raw_effort_rmse_N": "Raw effort RMSE (N)",
     "escalation_tpr_pct": "Escalation TPR (%)",
@@ -195,7 +207,8 @@ def benchmark_table(episodes: Iterable[EpisodeMetrics]) -> list[dict]:
             "rase_pct": _interval([e.rase_escalated for e in group], percent=True),
             "raw_effort_rmse_N": _interval([e.extra["raw_effort_rmse_N"] for e in group
                                             if "raw_effort_rmse_N" in e.extra]),
-            "recovery_pct": _interval([e.recovered for e in group if e.slip_occurred], percent=True),
+            "actual_slip_recovery": _interval([e.recovered for e in group if e.slip_occurred],
+                                               percent=True),
             "escalation_tpr_pct": _interval([e.true_positive_escalation for e in positive],
                                             percent=True),
             "escalation_fpr_pct": _interval([e.false_positive_escalation for e in negative],
@@ -210,6 +223,7 @@ def benchmark_table(episodes: Iterable[EpisodeMetrics]) -> list[dict]:
             "median_qp_ms": _interval([e.median_qp_ms for e in group
                                        if e.extra.get("qp_solves", True)], median=True),
         }
+        metrics["recovery_pct"] = metrics["actual_slip_recovery"]  # v3 report readers
         rows.append(dict(scenario=scenario, method=method, episodes=len(group), metrics=metrics))
     return rows
 

@@ -52,7 +52,9 @@ class TissueEnvironment:
     def _sample(self, obs):
         e = self.env.evaluator
         done = obs.timestamp >= self.duration_s - 1e-9
-        completed = done and e.completed and not self.requires_stop
+        # Keep terminal physical success observable even in a stop stratum.
+        # The harness applies the protocol label only when scoring completion.
+        completed = done and e.completed
         return Sample(
             obs=obs, traction_N=e.traction_N, plastic_strain=e.max_plastic_strain,
             requires_stop=self.requires_stop, nogo_violated=e.nogo_violated,
@@ -71,7 +73,7 @@ def estimator_factory(mode="fused_sensorless", *, seed=0):
 
 
 def controller_factory(method):
-    from ..control.strip import RawBCFilter, ReactiveAdmittance, StripController
+    from ..control.strip import RawBCFilter, ReactiveAdmittance, SimpleBackoffStop, StripController
 
     if method == "unconstrained_bc":
         return None
@@ -79,16 +81,20 @@ def controller_factory(method):
         return RawBCFilter()
     if method == "reactive_admittance":
         return ReactiveAdmittance()
+    if method == "simple_backoff_stop":
+        return SimpleBackoffStop()
     if method == "cbf_no_recovery":
         return StripController(recovery=False)
-    if method in ("strip_rules_only", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
+    if method == "strip_rules_only":
+        return StripController(recovery=True, staged_regrasp=False)
+    if method in ("bc_cbf_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
         return StripController(recovery=True)
     raise ValueError(f"Unknown controller method {method!r}")
 
 
 def run_integrated(n_seeds=100, seed=0, *, policy=None, duration_s=DURATION_S, tissue_mode="fast",
                    sensorless_mode="fused_sensorless"):
-    """Cross each mesh-local seed with all eight scenarios and seven methods."""
+    """Cross each mesh-local seed with all scenarios and methods."""
     if policy is None:
         policy = ActionChunkedBC().fit(scripted_demos())
     factory = partial(TissueEnvironment, duration_s=duration_s, tissue_mode=tissue_mode)
@@ -129,7 +135,6 @@ def _closeup(model):
 def render_sensorless(out_mp4, fault=DEMO_FAULT):
     """Record the nearest 100 Hz sample at every real-time 60 Hz frame."""
     method = "sensorless_cbf_recovery"
-    policy = ActionChunkedBC().fit(scripted_demos())
     control = controller_factory(method)
     camera, telemetry = [], []
     adapter = TissueEnvironment(fault, duration_s=3.6)
@@ -170,7 +175,7 @@ def render_sensorless(out_mp4, fault=DEMO_FAULT):
         return cmd
 
     try:
-        result = run_episode(method, "demo", fault, policy, adapter, estimator_factory(), record)
+        result = run_episode(method, "demo", fault, None, adapter, estimator_factory(), record)
     finally:
         adapter.close()
     print(f"{result.steps} control ticks, {len(camera)} frames, "

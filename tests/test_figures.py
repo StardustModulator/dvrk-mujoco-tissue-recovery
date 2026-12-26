@@ -10,7 +10,7 @@ from PIL import Image
 from dvrk_tissue_recovery.bench.figures import _interval, _perception, _summary
 
 
-REPORT = Path(__file__).resolve().parents[1] / "benchmark_results.json"
+REPORT = Path(__file__).resolve().parents[1] / "results" / "benchmark_results_test.json"
 
 
 def test_summary_uses_reported_denominators_and_channels():
@@ -45,7 +45,7 @@ assert "mujoco" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", code, "--input", str(REPORT), "--output", str(output)],
                    check=True, cwd=tmp_path,
-                   env={**os.environ, "PYTHONPATH": str(REPORT.parent / "src")})
+                   env={**os.environ, "PYTHONPATH": str(REPORT.parents[1] / "src")})
     with Image.open(output) as figure:
         assert figure.size == (1800, 1160)
         figure.verify()

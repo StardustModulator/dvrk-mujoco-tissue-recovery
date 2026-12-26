@@ -7,7 +7,9 @@ from math import inf, isfinite
 import numpy as np
 from numpy.typing import ArrayLike
 
-from ..contracts import CRTKObservation, EstimatorOutput, RecoveryAction, RegimeEstimate, SafetyTier
+from ..contracts import (
+    CBFCommand, CRTKObservation, EstimatorOutput, RecoveryAction, RegimeEstimate, SafetyTier,
+)
 from .cbf_qp import QPResult, ReleasePhase, RobustISSfCBFQP
 
 
@@ -29,6 +31,7 @@ class SafetySupervisor:
         occlusion_timeout_s: float = 0.30, violation_timeout_s: float = 0.10,
         release_time_s: float = 0.20, jaw_open_rad: float = 0.24,
         jaw_closed_rad: float = 0.038, regrasp_depth_m: float | None = None,
+        approach_clearance_m: float = 0.,
         unload_timeout_s: float = 0.45, release_threshold_N: float = 0.25,
     ) -> None:
         if not isinstance(max_retries, int) or max_retries < 0:
@@ -54,6 +57,9 @@ class SafetySupervisor:
         if regrasp_depth_m is not None and not 0 < regrasp_depth_m < inf:
             raise ValueError("Expected a positive regrasp depth")
         self.regrasp_depth_m = regrasp_depth_m
+        if not 0 <= approach_clearance_m < inf:
+            raise ValueError("Invalid approach clearance")
+        self.approach_clearance_m = approach_clearance_m
         self.operator_reset()
 
     def operator_reset(self) -> None:
@@ -129,8 +135,8 @@ class SafetySupervisor:
     def _recover(self, obs: CRTKObservation, est: EstimatorOutput, u_nom: ArrayLike):
         axis = self.qp.pull_axis
         if self.regrasp_depth_m is not None:
-            # Unload the pinch before opening. Approach a deeper bite on the
-            # original edge, preserving transverse alignment throughout.
+            # Approach a deeper bite on the original edge, preserving
+            # transverse alignment throughout.
             elapsed = obs.timestamp - self._started
             phase = elapsed / self.recovery_time_s
             velocity = np.array(u_nom, dtype=float)
@@ -139,11 +145,21 @@ class SafetySupervisor:
                 # Preserve the task's compliant backoff and pinch. A yield
                 # warning alone never authorizes opening or a deeper bite.
                 return velocity + min(0., axis @ u_nom) * axis, self.jaw_closed_rad
-            distance = axis @ (obs.ee_pose[:3, 3] - self._home) + self.regrasp_depth_m
-            velocity -= axis * np.clip(35. * distance, -.02, .036)
-            if phase < .6:
-                jaw = _ramp(self._jaw_start, self.jaw_open_rad, (phase - .1) / .2)
+            travel = axis @ (obs.ee_pose[:3, 3] - self._home)
+            if self.approach_clearance_m:
+                # Let the flap recoil while opening and recentering. Keep
+                # the distal pads clear until the jaw ramp has settled.
+                if phase < .28:
+                    speed = np.clip(30. * (travel - self.approach_clearance_m), 0., .036)
+                else:
+                    speed = np.clip(30. * (travel + self.regrasp_depth_m), -.02, .036)
+                jaw = _ramp(self._jaw_start, self.jaw_open_rad, phase / .15)
             else:
+                # Direct return used by the original rules-only comparator.
+                speed = np.clip(35. * (travel + self.regrasp_depth_m), -.02, .036)
+                jaw = _ramp(self._jaw_start, self.jaw_open_rad, (phase - .1) / .2)
+            velocity -= axis * speed
+            if phase >= .6:
                 jaw = _ramp(self.jaw_open_rad, self.jaw_closed_rad, (phase - .6) / .27)
         elif self.recovery_action is RecoveryAction.REGRASP:
             # Open while backing off, approach with open jaws, then re-close at rest.
@@ -172,6 +188,29 @@ class SafetySupervisor:
         if cmd.qp_status != "rase_stop":
             samples += ((cmd.qp_status, cmd.solve_time_ms),)
         return replace(cmd, qp_samples=samples, solve_time_ms=probe.solve_time_ms + cmd.solve_time_ms)
+
+    def _blackout_expired(self, now: float, blind: bool) -> bool:
+        self._blind_since = min(self._blind_since, now) if blind else inf
+        return now - self._blind_since >= self.occlusion_timeout_s - 1e-12
+
+    def guard_backoff(self, obs: CRTKObservation, est: EstimatorOutput,
+                      command: CBFCommand) -> CBFCommand:
+        """Pass the heuristic through unchanged until blindness or a failed retry.
+
+        The QP is used only for the common protective unload after latching.
+        """
+        now = obs.timestamp
+        invalid = not isfinite(now) or now < self._last_time
+        if not invalid:
+            self._last_time = now
+        blind = obs.visual_edge.occluded or est.regime is RegimeEstimate.OCCLUDED
+        failed = (command.retry_count and command.recovery_action != RecoveryAction.REGRASP
+                  and (est.regime is RegimeEstimate.SLIP or not est.contact_detected))
+        if self.auto_resume_locked or invalid or self._blackout_expired(now, blind) or failed:
+            return self._stop(obs, est, self.qp.stiffness(est, None), (0., 0., 0.), invalid=invalid)
+        self._last_jaw = command.jaw_pos_cmd
+        self.retry_count = command.retry_count
+        return command
 
     def step(
         self, obs: CRTKObservation, est: EstimatorOutput, u_nom: ArrayLike,
@@ -227,10 +266,9 @@ class SafetySupervisor:
             if not stalled or progress < self._progress:
                 self._progress = progress
         self._saturated_since = min(self._saturated_since, now) if stalled else inf
-        self._blind_since = min(self._blind_since, now) if blind else inf
         self._unsafe_since = min(self._unsafe_since, now) if unsafe else inf
         if (nominal.h_nogo < 0. or now - self._unsafe_since >= self.violation_timeout_s
-                or now - self._blind_since >= self.occlusion_timeout_s):
+                or self._blackout_expired(now, blind)):
             return self._with_probe(self._stop(obs, est, k, v_mount), nominal)
 
         regrasp = self.recovery_action is RecoveryAction.REGRASP

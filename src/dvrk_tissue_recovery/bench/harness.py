@@ -14,7 +14,8 @@ from ..contracts import (
 )
 from .policy import ActionChunkedBC, policy_state
 
-METHODS = ("unconstrained_bc", "raw_bc_cbf", "strip_rules_only", "reactive_admittance",
+BC_METHODS = ("unconstrained_bc", "raw_bc_cbf", "bc_cbf_recovery")
+METHODS = (*BC_METHODS, "strip_rules_only", "reactive_admittance", "simple_backoff_stop",
            "cbf_no_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
 SENSORLESS_MODES = ("motor_only", "rgb_only", "fused_sensorless")
 # Out-of-margin registration is a stress test, scored for completion and
@@ -25,10 +26,10 @@ UNRECOVERABLE = ("prolonged_blackout", "catastrophic_slip")
 SCENARIOS = RECOVERABLE + UNRECOVERABLE
 SPLIT_SEEDS = {
     "dev": {"fast": (1000, 80), "hires": (5000, 24)},
-    "test": {"fast": (2000, 160), "hires": (6000, 80)},
+    "test": {"fast": (3000, 160), "hires": (7000, 80)},
 }
 SEED_BASE = {mesh: start for mesh, (start, _) in SPLIT_SEEDS["dev"].items()}
-SEEDS_PER_MESH = 2000
+SEEDS_PER_MESH = 3000
 
 
 def mesh_seeds(tissue_mode: str, n_seeds: int, seed: int = 0) -> range:
@@ -63,20 +64,22 @@ def generate_scenarios(n_seeds: int = 100, seed: int = 0, *, tissue_mode: str = 
         friable_scale = .50 / np.sqrt(young)
         faults = {
             "nominal": {},
+            # Persistent low friction on both pads and the flap. A lighter
+            # retraction can still hold after the loaded bite slides out.
             "wet_slip": dict(wet_slip=True, wet_slip_time_s=rng.uniform(.55, .80),
-                             wet_slip_mu=rng.uniform(.12, .20)),
+                             wet_slip_mu=rng.uniform(.090, .105)),
             "friable_yield": dict(stiffness_yield_shift=True, young_scale=young,
                                    yield_scale=float(friable_scale)),
             "transient_occlusion": dict(visual_occlusion=True, occlusion_start_s=rng.uniform(.6, .95),
-                                         occlusion_duration_s=rng.uniform(.25, .55)),
+                                         occlusion_duration_s=rng.uniform(.30, .70)),
             "vessel_in_margin": dict(vessel_shift_xyz_m=_vessel_shift(rng, .00020, .00045, np.pi)),
             # Stress beyond the engineering reserve, biased toward the pull path.
             "vessel_out_of_margin": dict(
                 vessel_shift_xyz_m=_vessel_shift(rng, .00060, .00140, np.pi / 3)),
             "prolonged_blackout": dict(visual_occlusion=True, occlusion_start_s=rng.uniform(.6, .95),
-                                       occlusion_duration_s=rng.uniform(.9, 1.5)),
+                                       occlusion_duration_s=rng.uniform(.70, 1.35)),
             "catastrophic_slip": dict(wet_slip=True, wet_slip_time_s=rng.uniform(.45, .65),
-                                      wet_slip_mu=rng.uniform(.02, .05)),
+                                      wet_slip_mu=rng.uniform(.005, .020)),
         }
         for name in SCENARIOS:
             yield name, BenchmarkFault(seed=s, requires_stop=name in UNRECOVERABLE, **faults[name])
@@ -240,7 +243,7 @@ class RewindIL:
         return chunk[0]
 
 
-def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChunkedBC,
+def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChunkedBC | None,
                 env: Environment, estimator: Estimator, controller: Controller | None = None,
                 *, max_steps: int = 1000, yield_threshold: float = 0.001) -> EpisodeMetrics:
     """Score at observation times, integrating traction over actual elapsed sim time."""
@@ -263,6 +266,7 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
     qp_times = []
     slipped = nogo = escalated = requires_stop = False
     steps = 0
+    blind_s = 0.
     while True:
         force = float(sample.traction_N)
         obs = sample.obs
@@ -311,11 +315,13 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         if sample.done or steps >= max_steps:
             break
 
-        if method in ("strip_rules_only", "reactive_admittance"):
-            # Close, then request a constant pull. Never query the BC network.
+        if method not in BC_METHODS:
+            # The geometric task and its ablations share one reference.
             jaw = np.clip(.038 + 1.6 * (obs.jaw_pos - .16), .038, .24)
             action = np.array([0., 0., -.020 if estimate.contact_detected else 0., jaw])
         else:
+            if policy is None:
+                raise ValueError("A BC comparison requires a fitted policy")
             chunk = policy.predict_chunk(policy_state(obs))
             if chunk.shape[1:] != (4,):
                 raise ValueError("Expected [vx, vy, vz, jaw] commands")
@@ -360,6 +366,8 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         dt = sample.obs.timestamp - obs.timestamp
         if dt <= 0:
             raise ValueError("Environment time must increase")
+        if obs.visual_edge.occluded:
+            blind_s += dt
         product += 0.5 * (force + sample.traction_N) * dt
 
     if sample.peak_traction_N is not None:
@@ -369,10 +377,22 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
     if not np.isfinite([peak, product]).all() or min(peak, product) < 0:
         raise ValueError("Invalid cumulative traction measurement")
 
+    permanent = bool(max_plastic >= yield_threshold)
     completed = bool(sample.done and sample.completed and (not slipped or sample.recovered)
                      and not escalated and not requires_stop
-                     and not nogo and max_plastic <= yield_threshold)
+                     and not nogo and not permanent)
     recovered = completed and slipped and bool(sample.recovered)
+    # Retrospective only. Separate the actual shutter interval (clipped to
+    # this rollout) from blindness observed on the 100 Hz control clock.
+    blackout = 0.
+    if fault.visual_occlusion:
+        onset = fault.occlusion_start_s
+        blackout = max(0., min(fault.occlusion_duration_s, obs.timestamp - onset)
+                       - max(0., start_s - onset))
+    extra.update(actual_slip_occurred=slipped, slip_recovered=recovered,
+                 blackout_duration_s=float(blackout), observed_blind_s=float(blind_s),
+                 safe_stop_triggered=escalated, permanent_stretch=permanent, completed=completed,
+                 terminal_hold=bool(sample.done and sample.completed))
     if escalated and requires_stop:
         # Scheduled injection times are used only for retrospective scoring.
         onset = (fault.occlusion_start_s if fault.visual_occlusion else
@@ -386,7 +406,7 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         extra["nominal_force_rmse_N"] = float(np.sqrt(nominal_squared / nominal_samples))
     return EpisodeMetrics(
         method=method, seed=fault.seed, scenario=scenario, completed=completed,
-        plastic_yield_violated=max_plastic > yield_threshold, max_plastic_strain=max_plastic,
+        plastic_yield_violated=permanent, max_plastic_strain=max_plastic,
         peak_traction_N=peak, force_time_product_Ns=float(product), nogo_violated=nogo,
         slip_occurred=slipped, recovered=recovered, rase_escalated=escalated,
         true_positive_escalation=escalated and requires_stop,
