@@ -422,6 +422,17 @@ def test_loaded_stop_triggers_guarded_unload_then_latched_freeze(trigger):
     assert supervisor.release_phase is None and not supervisor.auto_resume_locked
 
 
+def test_blackout_low_motor_sample_cannot_release_a_stretched_strip():
+    controller = StripController(recovery=True)
+    obs = observation(xyz=(0., 0., .1204), jaw=.14, occluded=True)
+    est = estimate(RegimeEstimate.OCCLUDED, force=.10, uncertainty=1.2, strain=.14)
+    cmd = controller(obs, est, np.r_[PULL, CLOSED], unrecoverable_fault=True)
+    assert cmd.auto_resume_locked and cmd.release_phase is ReleasePhase.SAFE_UNLOAD
+    assert cmd.ee_vel_cmd[2] > 0. and cmd.jaw_pos_cmd == CLOSED
+    cmd = controller(replace(obs, timestamp=.1), replace(est, strain_hat=.01), np.r_[PULL, CLOSED])
+    assert cmd.release_phase is ReleasePhase.SAFE_RELEASE_FREEZE
+
+
 def test_blocked_unload_respects_fixture_until_timeout():
     vessel = CapsuleFixture([0., -.021, .0043], [0., .021, .0043], .0043)
     qp = RobustISSfCBFQP(F_max=2.2, fixtures=[vessel], K_eff=200., issf_gain=1e-5)
@@ -480,13 +491,86 @@ def test_blind_relief_does_not_mask_stalled_or_measured_overload(force, retreat,
     assert cmd.auto_resume_locked is stop
 
 
-def test_vessel_lookahead_brakes_inward_drift_before_nominal_reserve():
-    controller = StripController(recovery=False)
-    obs = observation(xyz=(.0011, 0., .1124))  # 0.40 mm nominal side clearance
-    obs.ee_vel[0] = -.005
-    cmd = controller.qp.solve(obs, estimate(), np.zeros(3), CLOSED)
+@pytest.mark.parametrize("angle", [0., np.pi/2, np.pi, -np.pi/4])
+def test_vessel_reserve_is_isotropic_about_nominal_capsule(angle):
+    qp = StripController(recovery=False).qp
+    assert qp.nogo_reserve_m == .00050
+    np.testing.assert_array_equal(qp.registration_m, np.zeros(3))
+    normal = np.array([np.cos(angle), 0., np.sin(angle)])
+    obs = observation(xyz=qp.fixtures[0].center + .0047 * normal)
+    cmd = qp.solve(obs, estimate(), np.zeros(3), CLOSED)
     assert cmd.qp_status == "optimal" and cmd.nogo_barrier_active
-    # Registration leaves 80 microns, while two ticks of drift consume 100.
-    assert cmd.ee_vel_cmd[0] == pytest.approx(.002)
+    # A 0.40 mm gap is 0.10 mm inside the reserve, from any direction.
+    np.testing.assert_allclose(cmd.ee_vel_cmd, .002 * normal, atol=1e-12)
+
+
+def test_vessel_lookahead_brakes_high_inward_speed():
+    qp = StripController(recovery=False).qp
+    obs = observation(xyz=(.0013, 0., .1124))
+    obs.ee_vel[0] = -.035
+    cmd = qp.solve(obs, estimate(), np.zeros(3), CLOSED)
+    assert cmd.nogo_barrier_active and cmd.ee_vel_cmd[0] > 0.
     obs.ee_vel[0] *= -1
-    assert not controller.qp.solve(obs, estimate(), np.zeros(3), CLOSED).nogo_barrier_active
+    assert not qp.solve(obs, estimate(), np.zeros(3), CLOSED).nogo_barrier_active
+
+
+def test_yield_relief_keeps_pinch_and_reduces_speed_as_tension_falls():
+    action = np.r_[PULL, CLOSED]
+    controller = StripController(recovery=True)
+    obs = observation(xyz=(0., 0., .1204))
+    warning = estimate(RegimeEstimate.YIELD_ONSET, force=1.6)
+    for t, force in [(0., 1.6), (.08, 1.05), (.12, .8)]:
+        cmd = controller(replace(obs, timestamp=t), replace(warning, tension_hat_N=force), action)
+        assert cmd.recovery_action is RecoveryAction.COMPLIANT_UNLOAD
+        assert cmd.jaw_pos_cmd == CLOSED and cmd.retry_count == 1
+        speed = cmd.ee_vel_cmd[2]
+        if t == 0.:
+            initial = speed
+        elif t == .08:
+            assert 0. < speed < initial
+        else:
+            assert speed == pytest.approx(0.)
+    # A brief warning lowers the traction target even after the regime clears.
+    resumed = controller(replace(obs, timestamp=.6), estimate(force=1.4), action)
+    assert resumed.ee_vel_cmd[2] > 0.
+    controller.operator_reset()
+    assert controller(obs, estimate(force=1.4), action).ee_vel_cmd[2] < 0.
+    bare = StripController(recovery=False)(obs, warning, action)
+    assert bare.ee_vel_cmd[2] < 0. and bare.recovery_action is RecoveryAction.TRACK_POLICY
+
+
+def test_factory_separates_raw_qp_and_task_controls():
+    from dvrk_tissue_recovery.bench.integration import controller_factory
+
+    obs = observation(xyz=(0., 0., .1204))
+    action = np.array([.006, -.004, -.002, .052])
+    assert controller_factory("unconstrained_bc") is None
+    raw = controller_factory("raw_bc_cbf")
+    assert isinstance(raw.qp, RobustISSfCBFQP) and not isinstance(raw, StripController)
+    cmd = raw(obs, estimate(), action)
+    np.testing.assert_array_equal(cmd.ee_vel_cmd, action[:3])
+    assert cmd.jaw_pos_cmd == action[3]
+    assert raw(obs, estimate(force=3.5), action).force_barrier_active
+    for method in ("strip_rules_only", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
+        full = controller_factory(method)
+        assert isinstance(full, StripController) and isinstance(full.supervisor, SafetySupervisor)
+        assert full.qp.nogo_reserve_m == raw.qp.nogo_reserve_m
+    assert controller_factory("cbf_no_recovery").supervisor is None
+    with pytest.raises(ValueError):
+        controller_factory("unknown")
+
+
+def test_reactive_admittance_backs_off_and_regrasps_without_qp():
+    from dvrk_tissue_recovery.bench.integration import controller_factory
+
+    controller = controller_factory("reactive_admittance")
+    obs = observation(xyz=(0., 0., .1204))
+    action = np.r_[PULL, CLOSED]
+    assert not hasattr(controller, "qp")
+    pull = controller(obs, estimate(force=.6), action)
+    backoff = controller(replace(obs, timestamp=.01), estimate(force=1.7), action)
+    assert pull.ee_vel_cmd[2] < 0. < backoff.ee_vel_cmd[2]
+    assert backoff.solve_time_ms == 0. and not backoff.cbf_active
+    slip = controller(replace(obs, timestamp=.02), estimate(RegimeEstimate.SLIP), action)
+    assert slip.recovery_action is RecoveryAction.REGRASP and slip.jaw_pos_cmd > CLOSED
+    assert controller(replace(obs, timestamp=.42), estimate(), action).jaw_pos_cmd == CLOSED

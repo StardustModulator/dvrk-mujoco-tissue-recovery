@@ -11,14 +11,19 @@ from pathlib import Path
 
 from .ink import BLUE, CARD, GREEN, INK, MUTED, RULE, RUST, TINT, Sheet
 
+DEFAULT_INPUT = Path("results/benchmark_results_test.json")
+FROZEN_SHA = "61f7693d788e45e6b406a77c786ebdc35345acb4"
 SENSORLESS = "sensorless_cbf_recovery"
-ORACLE = "oracle_dv5_cbf_recovery"
+ORACLE = "dv5_wrist_ft_cbf"
+LEGACY_ORACLE = "oracle_dv5_cbf_recovery"
 METHODS = {
     "unconstrained_bc": "Unconstrained BC",
-    "rewind_il": "Conformal Rewind Baseline",
-    "cbf_no_recovery": "CBF only",
-    SENSORLESS: "Sensorless + CBF",
-    ORACLE: "DV5 oracle + CBF",
+    "raw_bc_cbf": "Raw BC + CBF",
+    "strip_rules_only": "Rules only + CBF",
+    "reactive_admittance": "Reactive admittance",
+    "cbf_no_recovery": "CBF without recovery",
+    SENSORLESS: "Sensorless recovery",
+    ORACLE: "DV5 wrist F/T + CBF",
 }
 MESHES = (("fast", "Fast", BLUE), ("hires", "High resolution", GREEN))
 CHANNELS = {
@@ -28,7 +33,18 @@ CHANNELS = {
     "oracle_dv5": "DV5 oracle",
 }
 LEFT, RIGHT, WIDTH = 34, 910, 856
-ROWS = [304 + i*61 for i in range(len(METHODS))]
+PLOT_TOP, PLOT_BOTTOM = 272, 594
+
+
+def _method_rows(summary):
+    """Use the report's actual arms for either the archived or current sweep."""
+    labels = METHODS
+    if LEGACY_ORACLE in summary["fast"]:
+        labels = {**METHODS, LEGACY_ORACLE: "DV5 oracle + CBF",
+                  "rewind_il": "Conformal rewind", "cbf_no_recovery": "CBF only"}
+    spacing = (PLOT_BOTTOM - PLOT_TOP) / len(summary["fast"])
+    return [(method, labels[method], round(PLOT_TOP + (i + .5) * spacing))
+            for i, method in enumerate(summary["fast"])]
 
 
 def _panel(p, x, y, number, icon, title, caption, bottom):
@@ -49,35 +65,37 @@ def _interval(metric):
     """Keep an empty denominator distinct from an observed zero rate."""
     if metric["n"] == 0:
         return None
-    values = tuple(metric[key] for key in ("estimate", "low", "high"))
+    bounds = ("lower", "upper") if "lower" in metric else ("low", "high")
+    values = tuple(metric[key] for key in ("estimate", *bounds))
     if not all(isfinite(v) for v in values):
         raise ValueError("Expected finite estimates and confidence limits")
     return values
 
 
-def _method_labels(p, x):
-    for (method, name), y in zip(METHODS.items(), ROWS, strict=True):
+def _method_labels(p, x, rows):
+    for method, name, y in rows:
         if method == SENSORLESS:
-            p.box(x+11, y-27, x+WIDTH-11, y+27, TINT[BLUE], None)
+            p.box(x+11, y-20, x+WIDTH-11, y+20, TINT[BLUE], None)
         p.text(x+26, y, name, 20, BLUE if method == SENSORLESS else INK,
                bold=method == SENSORLESS)
 
 
 def _completion(p, summary, confidence):
     x = LEFT
-    _panel(p, x, 122, 1, "crosshair", "Task completion",
-           f"All trials, including protective stops. Whiskers show {confidence} exact intervals.", 614)
-    _method_labels(p, x)
-    left, right = x+316, x+610
+    _panel(p, x, 122, 1, "crosshair", "Overall completion",
+           f"Protective stops count as incomplete. Whiskers show {confidence} intervals.", 628)
+    rows = _method_rows(summary)
+    _method_labels(p, x, rows)
+    left, right = x+291, x+621
     for v in range(0, 101, 25):
         a = left+(right-left)*v/100
-        p.dash(a, 277, a, 580, RULE)
+        p.dash(a, PLOT_TOP, a, PLOT_BOTTOM, RULE)
         p.mono(a, 252, f"{v}%", 16, MUTED, anchor="mm")
-    p.line([(left, 277), (left, 580), (right, 580)])
+    p.line([(left, PLOT_TOP), (left, PLOT_BOTTOM), (right, PLOT_BOTTOM)])
     for j, (mesh, _, color) in enumerate(MESHES):
         column = x+731+j*95
         p.mono(column, 252, ("FAST", "HI-RES")[j], 16, color, bold=True, anchor="rm")
-        for method, y in zip(METHODS, ROWS, strict=True):
+        for method, _, y in rows:
             mean, low, high = _interval(summary[mesh][method]["completion_pct"])
             a, b, c = [left+(right-left)*v/100 for v in (low, mean, high)]
             h = y-9+j*18
@@ -88,7 +106,7 @@ def _completion(p, summary, confidence):
                 p.circle(b, h, 6, color, color)
             else:
                 p.box(b-5, h-5, b+5, h+5, CARD, color, 0, 2)
-            p.mono(column, y, f"{mean:.3f}%", 18, color, bold=True, anchor="rm")
+            p.mono(column, y, f"{mean:.1f}%", 20, color, bold=True, anchor="rm")
 
 
 def _ceiling(value):
@@ -102,28 +120,28 @@ def _ceiling(value):
 def _loads(p, summary):
     x = RIGHT
     _panel(p, x, 122, 2, "activity", "Tissue loading",
-           "Mean episode peak and force-time product (FTP). Both scales start at zero.", 614)
-    _method_labels(p, x)
+           "Mean peak traction and force-time product (FTP) per episode.", 628)
+    rows = _method_rows(summary)
+    _method_labels(p, x, rows)
     for col, (key, name) in enumerate((("peak_traction_N", "Peak traction (N)"),
                                        ("force_time_product_Ns", "FTP (N·s)"))):
-        left = x+316+col*265
-        right = left+165
+        left = x+274+col*290
+        right = left+192
         p.text(left, 252, name, 19, bold=True)
         maximum = _ceiling(max(summary[mesh][method][key]["estimate"]
-                               for method in METHODS for mesh, _, _ in MESHES))
-        p.line([(left, 277), (left, 580)])
+                               for method, _, _ in rows for mesh, _, _ in MESHES))
+        p.line([(left, PLOT_TOP), (left, PLOT_BOTTOM)])
         for j, (mesh, _, color) in enumerate(MESHES):
-            for method, y in zip(METHODS, ROWS, strict=True):
-                h = y-11+j*22
+            for method, _, y in rows:
+                h = y-10+j*20
                 value = summary[mesh][method][key]["estimate"]
                 p.line([(left+1, h), (right, h)], RULE, 1)
                 if value:
                     p.line([(left+1, h), (left+(right-left)*value/maximum, h)], color, 9)
-                places = 4 if maximum < .1 else 3
-                p.mono(left+248, h, f"{value:.{places}f}", 17, color, bold=True, anchor="rm")
-        p.line([(left, 580), (right, 580)])
-        p.mono(left, 596, "0", 15)
-        p.mono(right, 596, f"{maximum:g}", 15, anchor="rm")
+                p.mono(left+265, h, f"{value:.2f}", 18, color, bold=True, anchor="rm")
+        p.line([(left, PLOT_BOTTOM), (right, PLOT_BOTTOM)])
+        p.mono(left, 610, "0.00", 16)
+        p.mono(right, 610, f"{maximum:.2f}", 16, anchor="rm")
 
 
 def _rate(p, right, y, metric, color):
@@ -132,26 +150,30 @@ def _rate(p, right, y, metric, color):
         p.mono(right, y, "No cases", 18, MUTED, anchor="rm")
         return
     value, lo, hi = values
-    p.mono(right, y-9, f"{value:.3f}%  (n={metric['n']})", 18, color, bold=True, anchor="rm")
-    p.mono(right, y+15, f"[{lo:.3f}, {hi:.3f}]", 16, MUTED, anchor="rm")
+    p.mono(right, y-10, f"{value:.1f}%  (n={metric['n']})", 18, color, bold=True, anchor="rm")
+    p.mono(right, y+10, f"[{lo:.1f}, {hi:.1f}]", 16, MUTED, anchor="rm")
 
 
 def _rase(p, summary, confidence):
     x = LEFT
-    _panel(p, x, 636, 3, "shield", "RASE escalation",
-           f"Tier 2 stops by ground-truth requirement. Brackets give {confidence} exact intervals.", 1080)
-    for pos, name in ((x+26, "Recovery controller"), (x+274, "Mesh"),
-                      (x+590, "TPR  /  Stop required"), (x+829, "FPR  /  No stop required")):
-        p.text(pos, 772, name, 18, bold=True, anchor="rm" if pos > x+300 else "lm")
-    for i, method in enumerate((SENSORLESS, ORACLE)):
+    _panel(p, x, 650, 3, "shield", "Tier-2 protective stops",
+           f"Stop rates for supervised methods with {confidence} intervals.", 1088)
+    for pos, name in ((x+26, "Controller"), (x+267, "Mesh"),
+                      (x+583, "TPR / Stop required"), (x+829, "FPR / No stop required")):
+        p.text(pos, 782, name, 18, bold=True, anchor="rm" if pos > x+300 else "lm")
+    supervised = [(method, name) for method, name, _ in _method_rows(summary)
+                  if method in ("strip_rules_only", SENSORLESS, ORACLE, LEGACY_ORACLE)]
+    spacing = 47 if len(supervised) == 3 else 70
+    for i, (method, name) in enumerate(supervised):
+        top = 802 + 2*i*spacing
+        p.line([(x+26, top), (x+WIDTH-26, top)], RULE, 1)
+        p.text(x+26, top+spacing, name, 20, BLUE if method == SENSORLESS else INK,
+               bold=method == SENSORLESS)
         for j, (mesh, _, color) in enumerate(MESHES):
-            y = 827 + 68*(2*i+j)
+            y = top + spacing // 2 + spacing*j
             row = summary[mesh][method]
-            if j == 0:
-                p.line([(x+26, y-33), (x+WIDTH-26, y-33)], RULE, 1)
-            p.text(x+26, y, METHODS[method], 20, bold=i == 0)
-            p.mono(x+274, y, ("Fast", "Hi-res")[j], 18, color, bold=True)
-            _rate(p, x+590, y, row["escalation_tpr_pct"], GREEN)
+            p.mono(x+267, y, ("Fast", "Hi-res")[j], 18, color, bold=True)
+            _rate(p, x+583, y, row["escalation_tpr_pct"], GREEN)
             _rate(p, x+829, y, row["escalation_fpr_pct"], RUST)
 
 
@@ -175,42 +197,58 @@ def _perception(report, summary):
     return {mesh: {
         "Raw effort": rows[SENSORLESS]["raw_effort_rmse_N"],
         "Sensorless": rows[SENSORLESS]["force_rmse_N"],
-        "DV5 oracle": rows[ORACLE]["force_rmse_N"],
+        "DV5 oracle": rows[ORACLE if ORACLE in rows else LEGACY_ORACLE]["force_rmse_N"],
     } for mesh, rows in summary.items()}, False
 
 
-def _errors(p, report, summary, confidence):
+def _error_table(p, rows, title, top, spacing):
     x = RIGHT
-    rows, paired = _perception(report, summary)
-    caption = (f"Mean episode force RMSE (N) with {confidence} bootstrap intervals on paired seeds."
-               if paired else "Force RMSE (N). This report has no separate motor-only or RGB-only trials.")
-    _panel(p, x, 636, 4, "layers", "Perception ablations" if paired else "Perception comparison",
-           caption, 1080)
-    p.text(x+26, 772, "Input", 18, bold=True)
+    p.text(x+26, top, title, 19, bold=True)
+    p.line([(x+26, top+18), (x+WIDTH-26, top+18)], RULE, 1)
     for j, (mesh, label, color) in enumerate(MESHES):
         right = x+520+j*309
         n = next(iter(rows[mesh].values()))["n"]
-        p.mono(right, 772, f"{label} (n={n})", 17, color, bold=True, anchor="rm")
+        p.mono(right, top, f"{label} (n={n})", 17, color, bold=True, anchor="rm")
         for i, (name, metric) in enumerate(rows[mesh].items()):
-            y = 827 + i*64
+            y = top + 18 + spacing//2 + i*spacing
             if j == 0:
-                p.line([(x+26, y-33), (x+WIDTH-26, y-33)], RULE, 1)
-                p.text(x+26, y, name, 20, bold="Sensorless" in name)
+                p.text(x+26, y, name, 19, bold="Sensorless" in name)
             mean, lo, hi = _interval(metric)
-            p.mono(right-190, y, f"{mean:.4f}", 19, color, bold=True, anchor="rm")
-            p.mono(right, y, f"[{lo:.4f}, {hi:.4f}]", 17, MUTED, anchor="rm")
-    if not paired:
-        p.line([(x+26, 992), (x+WIDTH-26, 992)], RULE, 1)
-        p.text(x+26, 1034, f"Brackets show {confidence} bootstrap intervals for the mean episode RMSE.",
-               18, MUTED)
+            p.mono(right-156, y, f"{mean:.2f}", 19, color, bold=True, anchor="rm")
+            p.mono(right, y, f"[{lo:.2f}, {hi:.2f}]", 17, MUTED, anchor="rm")
 
 
-def render_summary(report, output, *, source="benchmark_results.json"):
+def _errors(p, report, summary, confidence):
+    _panel(p, RIGHT, 650, 4, "layers", "Force estimation error",
+           f"Mean episode RMSE (N) with {confidence} bootstrap intervals.", 1088)
+    rows, paired = _perception(report, summary)
+    if paired and "nominal_force_rmse_N" in summary["fast"][SENSORLESS]:
+        full = {mesh: {
+            "Nominal observer": methods[SENSORLESS]["nominal_force_rmse_N"],
+            "Sensorless fusion": methods[SENSORLESS]["force_rmse_N"],
+            "DV5 wrist F/T oracle": methods[ORACLE]["force_rmse_N"],
+        } for mesh, methods in summary.items()}
+        _error_table(p, full, "All trials per method", 782, 33)
+        _error_table(p, rows, "Paired subset", 924, 33)
+    else:
+        _error_table(p, rows, "Paired subset" if paired else "All trials per method", 782, 68)
+
+
+def _split_label(report):
+    """Only identify the clean, tagged test run as frozen."""
+    if (report.get("split") == "test" and report.get("frozen_commit_sha") == FROZEN_SHA
+            and report.get("git_dirty") is False):
+        return f"FROZEN TEST SPLIT (v3.0-frozen, {FROZEN_SHA[:7]})"
+    return f"{report['split'].upper()} SPLIT" if "split" in report else "ARCHIVED BENCHMARK"
+
+
+def render_summary(report, output, *, source=DEFAULT_INPUT.name):
     """All measurements, sample counts and intervals come from a single report."""
     summary = _summary(report)
     confidence = f"{report['confidence']:.0%}"
     p = Sheet(1800, 1160)
-    p.mono(34, 30, f"CLASSIC PSM   /   MUJOCO {report['mujoco']}   /   {len(report['scenarios'])} SCENARIOS",
+    split = _split_label(report)
+    p.mono(34, 30, f"{split}   /   CLASSIC PSM   /   {len(report['scenarios'])} SCENARIOS",
            18, BLUE, bold=True)
     p.text(32, 76, "dVRK tissue recovery benchmark", 42, bold=True)
     if "same first seeds in both resolutions" in report.get("allocation", ""):
@@ -220,22 +258,27 @@ def render_summary(report, output, *, source="benchmark_results.json"):
     else:
         specimen = None
     if specimen:
-        p.text(888, 62, specimen, 26, BLUE, role="note", anchor="mm")
-        p.line([(773, 86), (898, 82), (1002, 83)], BLUE)
+        p.text(950, 62, specimen, 26, BLUE, role="note", anchor="mm")
+        p.line([(835, 86), (960, 82), (1064, 83)], BLUE)
     for j, (mesh, label, color) in enumerate(MESHES):
         x = 1114+310*j
         if j:
             p.box(x-6, 37, x+6, 49, CARD, color, 0, 2)
         else:
             p.circle(x, 43, 7, color, color)
-        p.text(x+20, 43, label, 23, color, bold=True)
-        p.mono(x+20, 78, f"{report[mesh]['paired_seeds']} paired seeds", 18, INK)
-    _completion(p, summary, confidence)
+        count = report[mesh]["paired_seeds"]
+        p.text(x+20, 43, f"{label} (n={count})", 23, color, bold=True)
+        first = report.get("first_hires_seed" if j else "first_seed")
+        if first is not None:
+            p.mono(x+20, 78, f"Seeds {first}–{first+count-1}", 18, INK)
+    rates = confidence + (" Wilson" if "Wilson" in report.get("intervals", "") else " exact")
+    _completion(p, summary, rates)
     _loads(p, summary)
-    _rase(p, summary, confidence)
+    _rase(p, summary, rates)
     _errors(p, report, summary, confidence)
-    p.mono(34, 1122, source, 17, MUTED)
-    p.mono(1766, 1122, f"{report['duration_s']:g} s per trial   /   {report['physics_hz']} Hz physics"
+    p.mono(34, 1125, f"{split}   /   {source}", 17, MUTED)
+    p.mono(1766, 1125, f"MuJoCo {report['mujoco']}   /   {report['duration_s']:g} s per trial"
+           f"   /   {report['physics_hz']} Hz physics"
            f"   /   {report['control_hz']} Hz control", 17, MUTED, anchor="rm")
     output = Path(output)
     output.parent.mkdir(exist_ok=True, parents=True)
@@ -245,7 +288,7 @@ def render_summary(report, output, *, source="benchmark_results.json"):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, default=Path("benchmark_results.json"))
+    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--output", type=Path, default=Path("demo/benchmark_summary.png"))
     args = parser.parse_args(argv)
     print(render_summary(json.loads(args.input.read_text()), args.output, source=args.input.name))

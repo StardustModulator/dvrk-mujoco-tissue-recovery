@@ -29,11 +29,13 @@ def _trial(policy, fault, *, two_phase):
         ev = env.evaluator = _RecoilEvaluator(env.model, env.data)
         ev.positions = []
         obs = env.reset()
+        # Preload both trials identically before testing the stop under high tension.
+        loader = StripController(recovery=False)
         control = StripController(recovery=True)
         estimate = estimator_factory(seed=fault.seed)
         solves = []
         for _ in range(round(1.2 / env.dt)):
-            cmd = control(obs, estimate(obs), policy.act(obs))
+            cmd = loader(obs, estimate(obs), policy.act(obs))
             require(cmd.safety_tier is SafetyTier.NOMINAL, "Stop during release preload")
             solves.extend(cmd.qp_samples or [(cmd.qp_status, cmd.solve_time_ms)])
             obs = env.step_cartesian_velocity(cmd.ee_vel_cmd, cmd.jaw_pos_cmd)
@@ -88,6 +90,6 @@ def measure_release(policy):
     safe = _trial(policy, fault, two_phase=True)
     require(abs(immediate["preload_N"] - safe["preload_N"]) < 1e-8, "Mismatched preload")
     ratio = safe["peak_recoil_m_per_s"] / immediate["peak_recoil_m_per_s"]
-    return dict(mesh="fast", seed=fault.seed, young_scale=fault.young_scale,
+    return dict(mesh="fast", preload_method="cbf_no_recovery", seed=fault.seed, young_scale=fault.young_scale,
                 physics_hz=2000, loading_s=1.2, window_s=.8,
                 immediate=immediate, two_phase=safe, recoil_reduction_pct=100 * (1 - ratio))

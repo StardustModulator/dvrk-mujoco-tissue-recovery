@@ -6,6 +6,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -21,6 +22,7 @@ from dvrk_tissue_recovery.perception import (
     SensorlessMultimodalEstimator,
 )
 from dvrk_tissue_recovery.perception.oracle import SensorizedJawOracleEstimator
+from dvrk_tissue_recovery.perception.strip import StripEstimator
 
 
 def _imports(tree):
@@ -104,6 +106,109 @@ def sample(
             stretch_m=stretch,
         ),
     )
+
+
+def _drive_model(dt=.005):
+    # Leave two undriven coordinates and nonzero, distinct MJCF baselines.
+    return SimpleNamespace(
+        opt=SimpleNamespace(timestep=dt),
+        jnt_dofadr=np.arange(1, 10),
+        actuator_trnid=np.column_stack((np.arange(1, 9), np.full(8, -1))),
+        dof_frictionloss=np.linspace(.001, .01, 10),
+        dof_damping=np.linspace(.01, .1, 10),
+    )
+
+
+def test_transmission_randomizes_from_base_and_replays_without_compounding():
+    from dvrk_tissue_recovery.sim.disturbance import TransmissionDisturbance
+
+    model = _drive_model()
+    friction, damping = model.dof_frictionloss.copy(), model.dof_damping.copy()
+    plant = TransmissionDisturbance(model, seed=1000)
+
+    def episode():
+        stationary = np.zeros(8)
+        initial = plant.load(stationary)[2]
+        for _ in range(round(2.6 / plant.dt)):
+            final = plant.load(stationary)[2]
+        assert .25 <= abs(initial) <= .45
+        assert .20 <= abs(final - initial) <= .40
+        np.testing.assert_array_equal(model.dof_frictionloss[:2], friction[:2])
+        np.testing.assert_array_equal(model.dof_damping[:2], damping[:2])
+        coulomb = (model.dof_frictionloss - friction)[2:] / plant._coulomb
+        viscous = (model.dof_damping - damping)[2:] / plant._viscous
+        assert np.all((.60 <= coulomb) & (coulomb <= 1.50))
+        assert np.all((.65 <= viscous) & (viscous <= 1.45))
+        return (coulomb, viscous, plant.load(np.full(8, .02)), plant.sample(stationary))
+
+    first = episode()
+    plant.reset(1001)
+    second = episode()
+    assert all(not np.array_equal(a, b) for a, b in zip(first, second))
+    for _ in range(2):
+        plant.reset(1000)
+        np.testing.assert_array_equal(episode(), first)
+
+
+def test_free_space_bias_tracking_and_independent_nominal_replay():
+    from dvrk_tissue_recovery.sim.disturbance import TransmissionDisturbance
+
+    model = _drive_model()
+    plant = TransmissionDisturbance(model, seed=1000)
+    adaptive = GeneralizedMomentumObserver()
+    nominal = GeneralizedMomentumObserver(adaptive=False)
+    errors = []
+    seeds = range(1000, 1008)
+    for seed in seeds:
+        plant.reset(seed)
+        adaptive.reset()
+        nominal.reset()
+        assert adaptive.last_nominal_tension_N == 0.
+        # Alternate stationary and constant-speed free approaches. The
+        # synthetic motor balances both joint losses and the cable/seal load.
+        velocity = np.zeros(8)
+        velocity[2] = -.006 if seed % 2 else 0.
+        friction = np.sign(velocity) * model.dof_frictionloss[2:]
+        damping = velocity * model.dof_damping[2:]
+        for i in range(round(2.6 / plant.dt)):
+            t = i * plant.dt
+            obs = sample(t, jaw=.24, jaw_effort=0., speed=-velocity[2],
+                         tip_travel=-t * velocity[2])
+            motor = plant.sample(plant.load(velocity) + friction + damping)
+            obs.joint_effort[2] = .055 + motor[2]
+            estimate = adaptive.update(obs)
+            baseline = nominal.update(obs)
+            assert adaptive.last_nominal_tension_N == baseline.tension_hat_N
+            assert np.isfinite([*estimate, *baseline]).all()
+            assert estimate.tension_uncertainty_N > adaptive.bias_bound_N
+            if obs.timestamp >= .6:
+                errors.append((adaptive.signed_tension_N, nominal.signed_tension_N,
+                               estimate.tension_hat_N, baseline.tension_hat_N))
+    signed, raw, rectified, nominal_rectified = np.asarray(errors).T
+    # Compare per-episode signed means so opposite offsets cannot cancel.
+    corrected_bias = signed.reshape(len(seeds), -1).mean(axis=1)
+    nominal_bias = raw.reshape(len(seeds), -1).mean(axis=1)
+    assert _rms(corrected_bias) < .5 * _rms(nominal_bias)
+    assert _rms(signed) < _rms(raw)
+    assert _rms(rectified) < _rms(nominal_rectified)
+
+    # A grasped, sustained load must not be learned as a free-space offset.
+    adaptive.reset()
+    for i in range(100):
+        result = adaptive.update(sample(.01 * i, load=2.))
+        assert result.tension_hat_N == adaptive.last_nominal_tension_N
+
+
+@pytest.mark.parametrize("mode", ["motor_only", "fused_sensorless", "rgb_only", "oracle_dv5"])
+def test_strip_exposes_nominal_motor_baseline_only_in_motor_modes(mode):
+    estimator = StripEstimator(mode=mode)
+    obs = replace(sample(load=1.5), oracle_tension_N=1.5)
+    estimator(obs)
+    expected = GeneralizedMomentumObserver(adaptive=False).update(obs).tension_hat_N
+    uses_motor = mode in ("motor_only", "fused_sensorless")
+    assert estimator.last_nominal_tension_N == (expected if uses_motor else 0.)
+    estimator.reset()
+    assert estimator.last_nominal_tension_N == 0.
 
 
 @pytest.mark.parametrize("dt", [0.0005, 0.005, 0.02])
@@ -197,6 +302,52 @@ def test_tracking_edge_softening_is_yield_and_linear_loading_or_a_hold_is_not():
     assert softening[-1].slip_score < 0.1
     estimator.reset()
     assert pull(estimator) == elastic
+
+
+@pytest.mark.parametrize("camera_divisor", [1, 3])
+@pytest.mark.parametrize("knee_N", [1.3, 1.5, 1.8])
+def test_early_softening_against_identical_elastic_prefix(camera_divisor, knee_N):
+    rng = np.random.default_rng(1000)
+    elastic, friable = StripEstimator(), StripEstimator()
+    detected = False
+    for i in range(85):
+        t, stretch = i * .01, i * .0001
+        load = 290. * stretch
+        obs = sample(t, stretch, load + rng.normal(0., .035), speed=.01)
+        if camera_divisor > 1:
+            capture = .01 * (i - i % camera_divisor)
+            obs = replace(obs, visual_edge=replace(obs.visual_edge, capture_timestamp_s=capture))
+        nominal = elastic(obs)
+        assert nominal.regime is RegimeEstimate.ELASTIC
+        effort = obs.joint_effort.copy()
+        # The tangent falls to 10% while the jaws and edge keep moving together.
+        effort[2] += .90 * max(0., load - knee_N)
+        soft = friable(replace(obs, joint_effort=effort))
+        if load <= knee_N:
+            assert soft == nominal
+        if soft.regime is RegimeEstimate.YIELD_ONSET:
+            assert soft.slip_score < .5
+            detected = True
+    assert detected
+
+
+def test_local_elongation_needs_independent_images_and_slip_takes_priority():
+    estimator = StripEstimator()
+    for i in range(61):
+        t, x = .01 * i, .0002 * i
+        obs = sample(t, x, 155. * x - 35. * max(0., x - .0084), speed=.02)
+        # Only fresh frames resolve the local contour. Between frames even
+        # a large predicted distortion must not initiate a warning.
+        local = (.25 * x + 2. * max(0., x - .0084)) / .036 if i % 3 == 0 else .65
+        edge = replace(obs.visual_edge, capture_timestamp_s=.01 * (i - i % 3),
+                       local_strain=local)
+        result = estimator(replace(obs, visual_edge=edge))
+        if i < 42:
+            assert result.regime is RegimeEstimate.ELASTIC
+    assert result.regime is RegimeEstimate.YIELD_ONSET
+    escaped = sample(.63, .009, .3, tip_travel=.0126)
+    edge = replace(escaped.visual_edge, capture_timestamp_s=.63, local_strain=local)
+    assert estimator(replace(escaped, visual_edge=edge)).regime is RegimeEstimate.SLIP
 
 
 def test_noisy_breakaway_does_not_mimic_tissue_softening():
@@ -417,8 +568,6 @@ def test_rls_identifies_an_in_episode_step_and_ignores_cached_frames(factor):
 
 
 def test_ablation_channel_independence_and_oracle_replay():
-    from dvrk_tissue_recovery.perception.strip import StripEstimator
-
     assert StripEstimator is SensorlessMultimodalEstimator
     with pytest.raises(ValueError, match="mode"):
         StripEstimator(mode="typo")

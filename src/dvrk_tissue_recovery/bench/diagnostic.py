@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .harness import METHODS, RECOVERABLE, UNRECOVERABLE, calibrate_rewind, generate_scenarios
+from .harness import METHODS, RECOVERABLE, UNRECOVERABLE, generate_scenarios
 from .integration import DURATION_S
 from .policy import ActionChunkedBC, scripted_demos
 from .sweep import _episode
@@ -24,20 +24,19 @@ def _trial(job, policy):
 
 
 def run_diagnostic(seed=0, workers=6):
-    """Use one frozen BC and calibrate Rewind once on independent trials.
+    """Use one frozen BC for all methods that require it.
 
     The two full methods already exercise fusion and DV5. Run the two
     single-channel estimators with the same recovery controller as well.
     """
     policy = ActionChunkedBC().fit(scripted_demos())
-    policy.rewind_threshold = calibrate_rewind(policy)
     configurations = [(method, "fused_sensorless") for method in METHODS]
     configurations.extend(("sensorless_cbf_recovery", mode) for mode in ("motor_only", "rgb_only"))
     jobs = [(mesh, scenario, fault, method, mode)
             for mesh in ("fast", "hires")
             for scenario, fault in generate_scenarios(1, seed, tissue_mode=mesh)
             for method, mode in configurations]
-    # The parent already initialized EGL during training and calibration.
+    # The parent already initialized EGL during training.
     # Forking its rendering threads can leave the workers blocked on a lock.
     with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
         return list(pool.map(partial(_trial, policy=policy), jobs))

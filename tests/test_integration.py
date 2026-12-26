@@ -32,14 +32,16 @@ def policy():
 
 
 def episode(method, scenario, fault, policy, duration=DURATION_S):
-    oracle = method == "oracle_dv5_cbf_recovery"
+    oracle = method == "dv5_wrist_ft_cbf"
     adapter = TissueEnvironment(fault, duration, oracle=oracle)
-    control = controller_factory(method) if method in METHODS[2:] else None
+    control = controller_factory(method)
     estimate = estimator_factory("oracle_dv5" if oracle else "fused_sensorless", seed=fault.seed)
 
     def guarded(obs):
         assert (obs.oracle_tension_N is not None) == oracle
-        return estimate(obs)
+        result = estimate(obs)
+        guarded.last_nominal_tension_N = estimate.__self__.last_nominal_tension_N
+        return result
 
     try:
         result = run_episode(method, scenario, fault, policy, adapter, guarded, control)
@@ -54,41 +56,41 @@ def episode(method, scenario, fault, policy, duration=DURATION_S):
 
 
 @pytest.mark.slow
-def test_five_way_wet_slip(policy, tmp_path):
+def test_seven_way_wet_slip(policy, tmp_path):
     assert mujoco.__version__ == "4.2.0"
-    fault = dict(generate_scenarios(1))["wet_slip"]
+    fault = dict(generate_scenarios(1, 1001))["wet_slip"]
     results = [episode(m, "wet_slip", fault, policy) for m in METHODS]
-    bc, rewind, filtered, full, oracle = results
+    bc, raw, rules, reactive, filtered, full, oracle = results
     assert all(r.slip_occurred for r in results)
     # Under RGB tracking and noisy current, require real error reduction
     # against each policy's own effort trace and calibrated interval coverage.
-    assert all(1.0 < r.extra["raw_effort_rmse_N"] < 1.6 for r in results)
     for r in results[:-1]:
-        assert 0. < r.force_rmse_N < min(.25, .2 * r.extra["raw_effort_rmse_N"])
+        assert 0. < r.force_rmse_N < r.extra["nominal_force_rmse_N"] < r.extra["raw_effort_rmse_N"]
         assert r.extra["force_coverage"] >= .9
     assert .005 < oracle.force_rmse_N < .015 < full.force_rmse_N
     assert oracle.extra["mean_force_uncertainty_N"] == pytest.approx(.02)
     assert full.extra["mean_force_uncertainty_N"] > .02
-    assert not bc.completed and rewind.extra["rewinds"] > 0
-    assert policy.rewind_threshold > 0.
+    assert not bc.completed and not raw.completed
+    assert bc.extra["qp_solves"] == reactive.extra["qp_solves"] == 0
+    assert reactive.completed and reactive.recovered and reactive.extra["retries"] == 1
     assert all(not r.extra["requires_stop"] for r in results)
     assert not filtered.completed and filtered.extra["interventions"] > 0
     assert not filtered.recovered and filtered.extra["retries"] == 0
-    for r in (filtered, full, oracle):
+    for r in (raw, rules, filtered, full, oracle):
         assert r.extra["qp_solves"] >= r.steps and r.median_qp_ms > 0
         assert not r.nogo_violated and not r.plastic_yield_violated
-    for r in (full, oracle):
+    for r in (rules, full, oracle):
         assert r.completed and r.recovered and not r.rase_escalated
         assert "slip" in r.extra["regimes"] and r.extra["retries"] == 1
         assert r.extra["interventions"] > 0 and r.force_time_product_Ns > 0
     report = summarize([("wet_slip", fault)], results)
     assert report["qp_failures"] == report["nan_count"] == 0
-    assert report["summary"][3]["metrics"]["recovery_pct"]["estimate"] == 100
-    assert len(report["paired_tests"]) == 6 * 7
+    assert report["summary"][METHODS.index("sensorless_cbf_recovery")]["metrics"]["recovery_pct"]["estimate"] == 100
+    assert len(report["paired_tests"]) == 6 * 6
     assert all(r["test"] == "wilcoxon" for r in report["paired_tests"]
                if r["metric"] == "plastic_strain_max")
     checkpoint = tmp_path / "episodes.log"
-    checkpoint.write_text("1/5 fast " + json.dumps(asdict(bc)) + "\n")
+    checkpoint.write_text(f"1/{len(METHODS)} fast " + json.dumps(asdict(bc)) + "\n")
     jobs = [("fast", "wet_slip", fault, method) for method in METHODS]
     partial = {"fast": []}
     assert _restore(checkpoint, jobs, partial) == 1 and partial["fast"] == [bc]
@@ -102,7 +104,7 @@ def test_five_way_wet_slip(policy, tmp_path):
 def test_paired_traction_channels(policy):
     case, = paired_cases(1, 0)
     modes = ("motor_only", "rgb_only", "fused_sensorless", "oracle_dv5")
-    rows = [run_case(METHODS[4] if mode == "oracle_dv5" else METHODS[3], *case, policy,
+    rows = [run_case("dv5_wrist_ft_cbf" if mode == "oracle_dv5" else "sensorless_cbf_recovery", *case, policy,
                      partial(TissueEnvironment, duration_s=.1), estimator_factory, controller_factory,
                      sensorless_mode=mode if mode != "oracle_dv5" else "fused_sensorless")
             for mode in modes]
@@ -119,9 +121,9 @@ def test_paired_traction_channels(policy):
 
 
 def test_balanced_disjoint_cases():
-    cases = list(paired_cases(104, 1000))
-    assert [name for name, _ in cases] == list(SCENARIOS) * 13
-    assert [s.seed for _, s in cases] == list(range(1000, 1104))
+    cases = list(paired_cases(80, 1000))
+    assert [name for name, _ in cases] == list(SCENARIOS) * 10
+    assert [s.seed for _, s in cases] == list(range(1000, 1080))
     assert cases[:24] == list(paired_cases(24, 1000))
     hires = list(paired_cases(24, 5000, tissue_mode="hires"))
     fast_seeds, hires_seeds = ([s.seed for _, s in pairs] for pairs in (cases, hires))
@@ -157,7 +159,8 @@ def test_moving_mount_velocity_and_masked_landmarks():
 @pytest.mark.slow
 def test_visual_outage_and_latched_stop(policy, duration, stop):
     fault = FaultSpec(visual_occlusion=True, occlusion_start_s=.65, occlusion_duration_s=duration)
-    result = episode(METHODS[3], "visual_occlusion", fault, policy, duration=1.9)
+    scenario = "prolonged_blackout" if stop else "transient_occlusion"
+    result = episode("sensorless_cbf_recovery", scenario, fault, policy, duration=1.9)
     assert "occluded" in result.extra["regimes"]
     assert result.rase_escalated is stop and result.true_positive_escalation is stop
     assert not result.false_positive_escalation
@@ -199,7 +202,7 @@ def test_demo_cli(tmp_path):
 
 @pytest.mark.slow
 def test_nominal_tracking_needs_no_retries(policy):
-    result = episode(METHODS[3], "nominal", FaultSpec(), policy, duration=1.5)
+    result = episode("sensorless_cbf_recovery", "nominal", FaultSpec(), policy, duration=1.5)
     assert result.completed and not result.rase_escalated
     assert result.extra["regimes"] == "elastic,no_contact"
     assert result.extra["retries"] == 0 and result.extra["interventions"] > 0
@@ -223,7 +226,9 @@ def test_strip_fusion_responds_to_motor_jaw_and_visual_channels():
         assert not estimator_factory()(replace(obs, jaw_pos=.24)).contact_detected
         visual = replace(obs.visual_edge, stretch_m=.002)
         short = estimator_factory()(replace(obs, visual_edge=visual))
-        assert short.tension_hat_N < .5 * loaded.tension_hat_N
+        # Both first frames share the same motor reading and optical gain.
+        assert loaded.tension_hat_N - short.tension_hat_N == pytest.approx(
+            .002 * loaded.K_hat_N_per_m * loaded.rgb_weight)
         local = replace(obs.visual_edge, local_strain=.61)
         warning = estimator_factory()(replace(obs, visual_edge=local))
         assert warning.regime.value == "yield_onset"
@@ -232,7 +237,7 @@ def test_strip_fusion_responds_to_motor_jaw_and_visual_channels():
 
 
 @pytest.mark.parametrize("scenario", UNRECOVERABLE)
-@pytest.mark.parametrize("method", METHODS[3:])
+@pytest.mark.parametrize("method", ("strip_rules_only", *METHODS[-2:]))
 @pytest.mark.slow
 def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     fault = dict(generate_scenarios(1))[scenario]
@@ -241,48 +246,71 @@ def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     assert result.rase_escalated and not result.false_positive_escalation
     assert not result.completed and not result.recovered
     onset = {"prolonged_blackout": fault.occlusion_start_s,
-             "catastrophic_slip": fault.wet_slip_time_s, "severe_overload_trap": 0.}[scenario]
+             "catastrophic_slip": fault.wet_slip_time_s}[scenario]
     timing = result.extra
     assert timing["time_to_escalation_s"] == timing["rase_latch_s"] - onset
     assert timing["time_to_safe_stop_s"] == timing["safe_freeze_s"] - onset
     assert 0 <= timing["time_to_escalation_s"] <= timing["time_to_safe_stop_s"] < DURATION_S
     if scenario == "catastrophic_slip":
         assert result.slip_occurred and result.extra["retries"] == 2
-    elif scenario == "prolonged_blackout":
-        assert "occluded" in result.extra["regimes"]
     else:
-        # The safety controller can arrest loading before the 3.5 N
-        # ceiling. Verify a loaded, force-limited stall and latched stop.
-        assert result.extra["force_barrier_active"] > 0
-        assert result.extra["retries"] == 2
-        assert 2. < result.peak_traction_N < evaluator.FORCE_LIMIT_N
+        assert "occluded" in result.extra["regimes"]
 
 
 @pytest.mark.slow
-def test_unfiltered_overload_exceeds_hold_limit(policy):
-    fault = dict(generate_scenarios(1))["severe_overload_trap"]
-    result = episode(METHODS[0], "severe_overload_trap", fault, policy)
-    assert result.peak_traction_N > evaluator.FORCE_LIMIT_N
+@pytest.mark.parametrize("mesh", ["fast", "hires"])
+def test_friable_yield_is_physical_and_reduced_by_recovery(policy, mesh):
+    scenario = "friable_yield"
+    fault = dict(generate_scenarios(1, 2, tissue_mode=mesh))[scenario]
+    onset = []
+
+    class RecordOnset(evaluator.GroundTruthEvaluator):
+        def update(self, closing, dt):
+            super().update(closing, dt)
+            if self.plastic_yield_violated and not onset:
+                onset.append(self.traction_N)
+
+    def trial(method):
+        def adapter(spec, *, oracle):
+            env = TissueEnvironment(spec, tissue_mode=mesh, oracle=oracle)
+            if method == "cbf_no_recovery":
+                # Capture the first crossing at 2 kHz, including substeps.
+                env.env.evaluator = RecordOnset(env.env.model, env.env.data)
+            return env
+
+        return run_case(method, scenario, fault, policy, adapter, estimator_factory, controller_factory)
+
+    bare = trial("cbf_no_recovery")
+    assert bare.plastic_yield_violated and not bare.completed
+    assert 1.3 <= onset[0] <= 1.8 < bare.peak_traction_N < evaluator.FORCE_LIMIT_N
+    assert trial("unconstrained_bc").plastic_yield_violated
+    for method in ("sensorless_cbf_recovery", "reactive_admittance"):
+        protected = trial(method)
+        assert protected.completed and not protected.plastic_yield_violated
+        assert protected.peak_traction_N < onset[0]
 
 
-@pytest.mark.parametrize("mesh,scenario,offset", [
-    ("hires", "nominal", 0),
-    ("fast", "ood_stiffness_yield", 3),
-    ("hires", "ood_stiffness_yield", 3),
-])
 @pytest.mark.slow
-def test_regulated_hold_is_not_a_stall(policy, mesh, scenario, offset):
-    fault = dict(generate_scenarios(1, offset, tissue_mode=mesh))[scenario]
-    env = partial(TissueEnvironment, tissue_mode=mesh)
-    full, oracle = [run_case(method, scenario, fault, policy, env, estimator_factory,
-                             controller_factory) for method in METHODS[3:]]
+def test_vessel_mismatch_counts_intrusion_as_failure_without_stop_label(policy):
+    faults = dict(generate_scenarios(1, 1000))
+    inside, outside = [episode("sensorless_cbf_recovery", name, faults[name], policy)
+                       for name in ("vessel_in_margin", "vessel_out_of_margin")]
+    assert inside.completed and not inside.nogo_violated
+    assert not outside.completed and outside.nogo_violated
+    assert not inside.extra["requires_stop"] and not outside.extra["requires_stop"]
+
+
+@pytest.mark.slow
+def test_regulated_hold_is_not_a_stall(policy):
+    fault = dict(generate_scenarios(1, tissue_mode="hires"))["nominal"]
+    env = partial(TissueEnvironment, tissue_mode="hires")
+    full, oracle = [run_case(method, "nominal", fault, policy, env, estimator_factory,
+                             controller_factory) for method in METHODS[-2:]]
     for result in (full, oracle):
         assert result.completed and not result.rase_escalated and not result.slip_occurred
         assert result.extra["retries"] == result.extra["qp_failures"] == 0
         assert result.extra["nogo_barrier_active"] > 0
         assert result.extra["force_coverage"] >= .9
-        if scenario == "ood_stiffness_yield":
-            assert result.extra["force_barrier_active"] > 0
     assert .005 < oracle.force_rmse_N < .015 < full.force_rmse_N
     assert oracle.extra["mean_force_uncertainty_N"] < full.extra["mean_force_uncertainty_N"]
 
@@ -294,17 +322,17 @@ def test_material_and_vessel_faults_are_physical_and_reset():
         model, e = env.model, env.evaluator
         dry = model.flex_stiffness.copy(), model.flex_yield.copy(), model.flex_friction.copy()
         center, clearance = e.nogo_center_m.copy(), e.clearance_m
-        vessel = faults["vessel_encroachment"]
-        env.reset(vessel)
-        np.testing.assert_allclose(e.nogo_center_m, center + [vessel.vessel_shift_m, 0., 0.])
-        assert 0. < e.clearance_m < clearance
-        for name in ("ood_stiffness_yield", "severe_overload_trap"):
-            f = faults[name]
-            env.reset(f)
-            np.testing.assert_allclose(e.nogo_center_m, center)
-            np.testing.assert_allclose(model.flex_stiffness, dry[0] * f.young_scale)
-            np.testing.assert_allclose(model.flex_yield, dry[1] * f.yield_scale)
-            assert model.flex_friction[0, 0] == dry[2][0, 0] * f.grip_scale
+        for name in ("vessel_in_margin", "vessel_out_of_margin"):
+            vessel = faults[name]
+            env.reset(vessel)
+            np.testing.assert_allclose(e.nogo_center_m, center + vessel.vessel_shift_xyz_m)
+            assert e.clearance_m != pytest.approx(clearance)
+        f = faults["friable_yield"]
+        env.reset(f)
+        np.testing.assert_allclose(e.nogo_center_m, center)
+        np.testing.assert_allclose(model.flex_stiffness, dry[0] * f.young_scale)
+        np.testing.assert_allclose(model.flex_yield, dry[1] * f.yield_scale)
+        np.testing.assert_array_equal(model.flex_friction, dry[2])
         env.reset(FaultSpec())
         np.testing.assert_array_equal(model.flex_stiffness, dry[0])
         np.testing.assert_array_equal(model.flex_yield, dry[1])

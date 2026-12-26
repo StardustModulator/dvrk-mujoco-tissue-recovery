@@ -1,4 +1,4 @@
-"""Backwards-compatible entry point for the anchored flap benchmark."""
+"""Anchored flap estimator, including the motor baseline `last_nominal_tension_N`."""
 
 from .estimator import SensorlessMultimodalEstimator
 

@@ -38,6 +38,8 @@ import mujoco
 import dvrk_tissue_recovery
 from dvrk_tissue_recovery import DVRKTissueEnv, Specimen, Trial
 from dvrk_tissue_recovery.assets import ASSET_DIR, PSM_CLASSIC, asset_paths
+from dvrk_tissue_recovery.bench.harness import METHODS, SCENARIOS, generate_scenarios
+from dvrk_tissue_recovery.bench.integration import controller_factory, estimator_factory
 from dvrk_tissue_recovery.sim import inspect_arm
 from dvrk_tissue_recovery.sim.arm import equality_counts
 
@@ -56,12 +58,20 @@ for source in json.loads((ASSET_DIR / "meshes.json").read_text()):
 model = mujoco.MjModel.from_xml_path(str(PSM_CLASSIC))
 assert inspect_arm(model)["neq_grasp"] == 0
 assert Trial(Specimen(), "elastic").m.nflex == 1
+assert len(METHODS) == 7 and len(SCENARIOS) == 8
+for method in METHODS:
+    assert (controller_factory(method) is None) == (method == "unconstrained_bc")
 for mode, vertices in (("fast", 70), ("hires", 126)):
     env = DVRKTissueEnv(mode)
     assert env.model.nflexvert == vertices
     assert env.model.nmesh == model.nmesh > 0
     counts = equality_counts(env.model)
     assert counts["neq_grasp"] == counts["welds"] == 0
+    fault = dict(generate_scenarios(1, tissue_mode=mode))["vessel_in_margin"]
+    obs = env.reset(fault)
+    est = estimator_factory(seed=fault.seed)
+    assert est(obs).timestamp == 0.
+    assert isinstance(est.__self__.last_nominal_tension_N, float)
     assert env.step().timestamp > 0.
     env.close()
 """

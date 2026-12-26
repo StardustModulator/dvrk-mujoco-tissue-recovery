@@ -9,6 +9,7 @@ import json
 from multiprocessing import get_context
 from pathlib import Path
 import platform
+import subprocess
 import sys
 
 import mujoco
@@ -19,8 +20,8 @@ from ..contracts import EpisodeMetrics
 from ..sim.scene import build
 from .gate0 import physics_summary
 from .harness import (
-    METHODS, RECOVERABLE, SCENARIOS, SEED_BASE, UNRECOVERABLE,
-    calibrate_rewind, generate_scenarios, run_case,
+    METHODS, RECOVERABLE, SCENARIOS, SEED_BASE, SEEDS_PER_MESH, SPLIT_SEEDS, UNRECOVERABLE,
+    generate_scenarios, run_case,
 )
 from .integration import (
     CONTROL_HZ, DURATION_S, TissueEnvironment, controller_factory, estimator_factory,
@@ -30,8 +31,7 @@ from .release import measure_release
 from .stats import benchmark_table, paired_tests
 
 SENSORLESS, ORACLE = METHODS[-2:]
-COMPARISONS = [(method, baseline) for method in (SENSORLESS, ORACLE)
-               for baseline in METHODS[:3]] + [(SENSORLESS, ORACLE)]
+COMPARISONS = [(SENSORLESS, baseline) for baseline in METHODS if baseline != SENSORLESS]
 SINGLE_CHANNELS = ("motor_only", "rgb_only")
 ABLATION_SEEDS = {"fast": 16, "hires": 8}
 DEFAULT_WORKERS = 4
@@ -145,19 +145,55 @@ def _restore(checkpoint, jobs, results):
     return count
 
 
-def run_sweep(fast=80, hires=24, seed=1000, workers=DEFAULT_WORKERS, checkpoint=None):
-    if min(fast, hires, workers) < 1:
-        raise ValueError("Expected positive counts")
-    offset = seed - SEED_BASE["fast"] if seed >= SEED_BASE["fast"] else seed
-    cases = {mode: list(paired_cases(n, offset, tissue_mode=mode))
-             for mode, n in (("fast", fast), ("hires", hires))}
+def _git_state():
+    """Snapshot the source checkout before training or writing a checkpoint."""
+    def git(*args):
+        return subprocess.check_output(
+            ["git", *args], cwd=Path(__file__).resolve().parent, text=True,
+            stderr=subprocess.DEVNULL).strip()
+
+    try:
+        return git("rev-parse", "HEAD"), bool(git("status", "--porcelain"))
+    except (OSError, subprocess.CalledProcessError):
+        # A wheel can run outside a repository. Never claim a clean checkout.
+        return None, None
+
+
+def _allocation(split, fast=None, hires=None, seed=None):
+    """Keep overrides in the selected half of each mesh block."""
+    if split not in SPLIT_SEEDS:
+        raise ValueError("Expected dev or test split")
+    defaults = SPLIT_SEEDS[split]
+    start = defaults["fast"][0]
+    offset = 0 if seed is None else seed
+    if offset >= SEED_BASE["fast"]:
+        offset -= start
+    allocation = {}
+    for mesh, count in (("fast", fast), ("hires", hires)):
+        base, default_count = defaults[mesh]
+        n = default_count if count is None else count
+        if offset < 0 or n < 1 or offset + n > SEEDS_PER_MESH // 2:
+            raise ValueError(f"Seed range outside the {split} split for {mesh}")
+        allocation[mesh] = (base + offset, n)
+    return allocation
+
+
+def run_sweep(fast=None, hires=None, seed=None, workers=DEFAULT_WORKERS, checkpoint=None, *,
+              split="dev"):
+    if workers < 1:
+        raise ValueError("Expected positive worker count")
+    allocation = _allocation(split, fast, hires, seed)
+    frozen_commit_sha, git_dirty = _git_state()
+    cases = {mode: list(paired_cases(n, start, tissue_mode=mode))
+             for mode, (start, n) in allocation.items()}
     fast_seeds = {spec.seed for _, spec in cases["fast"]}
     hires_seeds = {spec.seed for _, spec in cases["hires"]}
     disjoint = fast_seeds.isdisjoint(hires_seeds)
-    if len(fast_seeds) != fast or len(hires_seeds) != hires or not disjoint:
+    if (len(fast_seeds) != allocation["fast"][1] or len(hires_seeds) != allocation["hires"][1]
+            or not disjoint):
         raise ValueError("Mesh seeds must be unique and disjoint")
     jobs = []
-    for i in range(max(fast, hires)):
+    for i in range(max(map(len, cases.values()))):
         for mode, pairs in cases.items():
             if i < len(pairs):
                 name, spec = pairs[i]
@@ -166,12 +202,13 @@ def run_sweep(fast=80, hires=24, seed=1000, workers=DEFAULT_WORKERS, checkpoint=
         jobs.extend((mode, name, spec, channel)
                     for name, spec in pairs[:ABLATION_SEEDS[mode]] for channel in SINGLE_CHANNELS)
     policy = ActionChunkedBC().fit(scripted_demos())
-    policy.rewind_threshold = calibrate_rewind(policy)
     worker = partial(_episode, policy=policy, duration_s=DURATION_S)
     results = {mode: [] for mode in cases}
+    if checkpoint is not None:
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
     count = _restore(checkpoint, jobs, results)
     pending = jobs[count:]
-    # The parent already initialized EGL during training and calibration.
+    # The parent already initialized EGL during training.
     # Forking its rendering threads can leave the workers blocked on a lock.
     with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
         completed = zip(pending, pool.map(worker, pending), strict=True)
@@ -185,6 +222,8 @@ def run_sweep(fast=80, hires=24, seed=1000, workers=DEFAULT_WORKERS, checkpoint=
                 print(f"{i}/{len(jobs)} episodes", file=sys.stderr, flush=True)
 
     report = dict(
+        split=split, frozen_commit_sha=frozen_commit_sha, git_dirty=git_dirty,
+        stress_scenarios=["vessel_out_of_margin"],
         mujoco=mujoco.__version__, python=platform.python_version(), numpy=np.__version__,
         scipy=scipy.__version__, workers=workers, first_seed=min(fast_seeds),
         first_hires_seed=min(hires_seeds), duration_s=DURATION_S,
@@ -192,17 +231,17 @@ def run_sweep(fast=80, hires=24, seed=1000, workers=DEFAULT_WORKERS, checkpoint=
         methods=METHODS, scenarios=SCENARIOS, confidence=.95,
         recoverable=RECOVERABLE, unrecoverable=UNRECOVERABLE, disjoint_seeds=disjoint,
         allocation="Round-robin scenario per seed, disjoint mesh seed blocks",
-        intervals="Clopper-Pearson percentages, percentile bootstrap continuous metrics",
+        intervals="Wilson percentages, percentile bootstrap continuous metrics",
         bootstrap_samples=2000, bootstrap_seed=0,
-        counter_scope="Mesh counts cover the five main methods. Benchmark totals add unique "
+        counter_scope="Mesh counts cover the seven main methods. Benchmark totals add unique "
                       "single-channel runs. Overall totals also include both releases and steering.",
         inference=dict(
             pairing="Same scenario and seed within mesh",
             tests="Two-sided exact McNemar for completion and Tier 2, Wilcoxon signed-rank "
                   "with zero differences omitted for continuous outcomes",
-            correction="Holm-Bonferroni across seven method comparisons per endpoint per mesh",
+            correction="Holm-Bonferroni across six method comparisons per endpoint per mesh",
             alpha=.05, mean_difference="A minus B, percentage points for binary endpoints",
-            timing="From scheduled fault onset (reset for overload) to first Tier 2 latch "
+            timing="From scheduled fault onset to first Tier 2 latch "
                    "and first frozen release command respectively, conditional on observed "
                    "true-positive events. Misses remain in the sensitivity denominator.",
         ),
@@ -233,7 +272,7 @@ def summary_markdown(report):
     def interval(metric):
         if not metric["n"]:
             return "—"
-        return "{estimate:.2f} [{low:.2f}, {high:.2f}]".format(**metric)
+        return "{estimate:.2f} [{lower:.2f}, {upper:.2f}]".format(**metric)
 
     lines = []
     for mode in ("fast", "hires"):
@@ -242,7 +281,7 @@ def summary_markdown(report):
         lines.extend([
             f"### {mode.capitalize()}{mesh} · {section['paired_seeds']} paired seeds",
             "",
-            "Completion and Tier 2 rates are percentages with 95% Clopper-Pearson intervals. "
+            "Completion and Tier 2 rates are percentages with 95% Wilson intervals. "
             "Stop time uses a 95% bootstrap interval.",
             "",
             "| Method | Completed | Completion | Recoverable | Tier 2 TPR | Tier 2 FPR "
@@ -263,8 +302,8 @@ def summary_markdown(report):
         lines.extend([
             "",
             "| Method | Yield | No-go | Recovered / slips | Stops | Peak N | FTP N·s "
-            "| Raw RMSE N | Force RMSE N | QP ms |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Raw RMSE N | Nominal RMSE N | Force RMSE N | QP ms |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for row in section["summary"]:
             m = row["metrics"]
@@ -273,7 +312,7 @@ def summary_markdown(report):
                 f"{m['recovery_pct'].get('k', 0)} / {m['slip_pct']['k']}", str(m["rase_pct"]["k"]),
             ]
             for key in ("peak_traction_N", "force_time_product_Ns", "raw_effort_rmse_N",
-                        "force_rmse_N", "median_qp_ms"):
+                        "nominal_force_rmse_N", "force_rmse_N", "median_qp_ms"):
                 value = m[key]["estimate"]
                 cells.append("—" if value is None else f"{value:.6f}")
             lines.append("| " + " | ".join(cells) + " |")
@@ -287,15 +326,18 @@ def summary_markdown(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fast", type=int, default=80)
-    parser.add_argument("--hires", type=int, default=24)
-    parser.add_argument("--seed", type=int, default=1000)
+    parser.add_argument("--split", choices=tuple(SPLIT_SEEDS), default="dev")
+    parser.add_argument("--fast", type=int, help="Override fast paired seed count")
+    parser.add_argument("--hires", type=int, help="Override hires paired seed count")
+    parser.add_argument("--seed", type=int, help="First fast seed or offset within this split")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--output", type=Path, default=Path("benchmark_results.json"))
     parser.add_argument("--checkpoint", type=Path,
                         help="Append or resume a partial run. Use only with identical code and settings.")
     args = parser.parse_args(argv)
-    report = run_sweep(args.fast, args.hires, args.seed, args.workers, args.checkpoint)
+    report = run_sweep(args.fast, args.hires, args.seed, args.workers, args.checkpoint,
+                       split=args.split)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(summary_markdown(report))
 

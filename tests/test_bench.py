@@ -6,7 +6,6 @@ import subprocess
 
 import numpy as np
 import pytest
-from scipy.stats import beta
 
 from dvrk_tissue_recovery.bench.demo import Telemetry, render_split_screen_video
 from dvrk_tissue_recovery.bench.harness import (
@@ -15,7 +14,7 @@ from dvrk_tissue_recovery.bench.harness import (
 )
 from dvrk_tissue_recovery.bench.policy import ActionChunkedBC, policy_state, scripted_demos
 from dvrk_tissue_recovery.bench.stats import (
-    COLUMNS, bootstrap_ci, clopper_pearson_ci, format_json, format_markdown,
+    COLUMNS, bootstrap_ci, wilson_ci, format_json, format_markdown,
     holm_bonferroni, paired_tests, paired_wilcoxon_or_mcnemar,
 )
 from dvrk_tissue_recovery.contracts import (
@@ -77,10 +76,10 @@ def test_closed_loop_demos_and_time_free_policy():
     assert not np.allclose(policy.act(obs), policy.act(moved))
 
 
-def test_exact_binomial_limits_and_seeded_bootstrap():
-    assert clopper_pearson_ci(0, 10) == pytest.approx((0, 1 - .025**.1))
-    assert clopper_pearson_ci(10, 10) == pytest.approx((.025**.1, 1))
-    assert clopper_pearson_ci(4, 9) == (beta.ppf(.025, 4, 6), beta.ppf(.975, 5, 5))
+def test_wilson_score_limits_and_seeded_bootstrap():
+    assert wilson_ci(0, 10) == pytest.approx((0, .2775328))
+    assert wilson_ci(10, 10) == pytest.approx((.7224672, 1))
+    assert wilson_ci(4, 9) == pytest.approx((.18877852, .73334871))
     x = np.array([-1., 1., 2., 3., 8.])
     indices = np.random.default_rng(0).integers(len(x), size=(2000, len(x)))
     means = np.sort(x[indices].mean(axis=1))
@@ -90,7 +89,7 @@ def test_exact_binomial_limits_and_seeded_bootstrap():
     assert bootstrap_ci([7.]) == (7., 7., 7.)
     for k, n in ((0, 0), (-1, 4), (5, 4)):
         with pytest.raises(ValueError):
-            clopper_pearson_ci(k, n)
+            wilson_ci(k, n)
     with pytest.raises(ValueError):
         bootstrap_ci([])
 
@@ -124,7 +123,11 @@ def test_paired_scenarios():
     cases = list(generate_scenarios())
     assert cases == list(generate_scenarios())
     assert len(cases) == 100 * len(SCENARIOS)
-    assert len(RECOVERABLE) == 5 and len(UNRECOVERABLE) == 3
+    assert RECOVERABLE == ("nominal", "wet_slip", "friable_yield", "transient_occlusion",
+                           "vessel_in_margin", "vessel_out_of_margin")
+    assert UNRECOVERABLE == ("prolonged_blackout", "catastrophic_slip")
+    assert SCENARIOS == RECOVERABLE + UNRECOVERABLE
+    shifts = []
     for i in range(100):
         block = dict(cases[i*len(SCENARIOS):(i+1)*len(SCENARIOS)])
         assert tuple(block) == SCENARIOS
@@ -135,17 +138,22 @@ def test_paired_scenarios():
         assert .02 <= block["catastrophic_slip"].wet_slip_mu <= .05
         assert .25 <= block["transient_occlusion"].occlusion_duration_s <= .55
         assert .9 <= block["prolonged_blackout"].occlusion_duration_s <= 1.5
-        ood, severe = block["ood_stiffness_yield"], block["severe_overload_trap"]
-        assert 2 <= ood.young_scale <= 4 and .35 <= ood.yield_scale <= .5
-        assert 5 <= severe.young_scale == severe.grip_scale <= 6
-        assert 0. < block["vessel_encroachment"].vessel_shift_m < .00035
+        friable = block["friable_yield"]
+        assert friable.stiffness_yield_shift and .85 <= friable.young_scale <= 1.15
+        assert 0. < friable.yield_scale < 1.
+        inside = block["vessel_in_margin"].vessel_shift_xyz_m
+        outside = block["vessel_out_of_margin"].vessel_shift_xyz_m
+        assert .0002 <= np.linalg.norm(inside) <= .00045
+        assert .0006 <= np.linalg.norm(outside) <= .0014 and outside[0] > 0.
+        shifts.append((inside[0], inside[2], outside[2]))
+    assert np.all(np.min(shifts, axis=0) < 0.) and np.all(np.max(shifts, axis=0) > 0.)
 
 
 def test_disjoint_mesh_seeds():
-    fast_seeds = mesh_seeds("fast", 1000)
-    hires_seeds = mesh_seeds("hires", 1000)
+    fast_seeds = mesh_seeds("fast", 2000)
+    hires_seeds = mesh_seeds("hires", 2000)
     assert set(fast_seeds).isdisjoint(set(hires_seeds))
-    assert fast_seeds == range(1000, 2000) and hires_seeds == range(5000, 6000)
+    assert fast_seeds == range(1000, 3000) and hires_seeds == range(5000, 7000)
     for mode, seeds in (("fast", fast_seeds), ("hires", hires_seeds)):
         assert {f.seed for _, f in generate_scenarios(10, tissue_mode=mode)} == set(seeds[:10])
         with pytest.raises(ValueError):
@@ -194,16 +202,19 @@ def estimate(obs):
 
 def controller_factory(method):
     def control(obs, est, action):
-        if method == "oracle_dv5_cbf_recovery":
+        if method == "dv5_wrist_ft_cbf":
             assert obs.oracle_tension_N is None
             assert est.tension_hat_N == 999. and est.tension_uncertainty_N == .02
         else:
             assert obs.oracle_tension_N is None and est.tension_uncertainty_N > 0
-        stop = method != "cbf_no_recovery" and obs.timestamp > 0
+        supervised = method in ("strip_rules_only", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
+        stop = supervised and obs.timestamp > 0
+        filtered = method != "reactive_admittance"
         return CBFCommand(
             ee_vel_cmd=np.zeros(3), jaw_pos_cmd=.3 if stop else float(action[3]),
-            cbf_active=True, slack_used=0., qp_status="rase_stop" if stop else "optimal",
-            solve_time_ms=.2, h_force=.1, h_strain=.2, h_nogo=.3,
+            cbf_active=filtered, slack_used=0.,
+            qp_status="rase_stop" if stop else "optimal" if filtered else "no_qp",
+            solve_time_ms=.2 if filtered else 0., h_force=.1, h_strain=.2, h_nogo=.3,
             safety_tier=SafetyTier.TIER2_RASE_STOP if stop else SafetyTier.NOMINAL,
             recovery_action=RecoveryAction.RASE_STOP_RELEASE if stop else RecoveryAction.TRACK_POLICY,
             retry_count=0, auto_resume_locked=stop)
@@ -211,11 +222,11 @@ def controller_factory(method):
 
 
 @pytest.mark.slow
-def test_five_way_paired_benchmark_and_reports():
+def test_seven_way_paired_benchmark_and_reports():
     envs = []
 
     def factory(fault, *, oracle):
-        assert oracle == (len(envs) % len(METHODS) == 4)
+        assert oracle == (METHODS[len(envs) % len(METHODS)] == "dv5_wrist_ft_cbf")
         envs.append(MockEnv(fault))
         return envs[-1]
 
@@ -233,14 +244,14 @@ def test_five_way_paired_benchmark_and_reports():
 
     policy = ActionChunkedBC().fit(scripted_demos())
     rows = run_benchmark(factory, estimator, controller_factory, policy)
-    assert len(rows) == 100 * len(SCENARIOS) * 5
+    assert len(rows) == 100 * len(SCENARIOS) * len(METHODS)
     assert all(env.closed for env in envs)
-    for i in range(0, len(rows), 5):
-        group = rows[i:i+5]
+    for i in range(0, len(rows), len(METHODS)):
+        group = rows[i:i+len(METHODS)]
         assert tuple(e.method for e in group) == METHODS
         assert len({(e.scenario, e.seed) for e in group}) == 1
-        assert all(env.fault is envs[i].fault for env in envs[i:i+5])
-        assert envs[i+4].actions[-1][1] == .3
+        assert all(env.fault is envs[i].fault for env in envs[i:i+len(METHODS)])
+        assert envs[i+len(METHODS)-1].actions[-1][1] == .3
         for e in group:
             assert isinstance(e, EpisodeMetrics) and e.steps == 2
             assert e.peak_traction_N == .4 and e.plastic_yield_violated
@@ -248,8 +259,9 @@ def test_five_way_paired_benchmark_and_reports():
             assert e.slip_occurred == envs[i].fault.wet_slip
             assert not e.completed and not e.recovered  # earlier plastic violation
             assert e.nogo_violated == envs[i].fault.trocar_drift
-            assert e.rase_escalated == (e.method in METHODS[3:])
-            assert e.median_qp_ms == (.2 if e.method in METHODS[2:] else 0.)
+            assert e.rase_escalated == (e.method in ("strip_rules_only", *METHODS[-2:]))
+            unfiltered = e.method in ("unconstrained_bc", "reactive_admittance")
+            assert e.median_qp_ms == (0. if unfiltered else .2)
             assert e.force_rmse_N == pytest.approx(
                 np.sqrt(np.mean((999. - np.array([0., .2, .4]))**2))
                 if e.method == METHODS[-1] else np.sqrt(.2/3))
@@ -258,7 +270,7 @@ def test_five_way_paired_benchmark_and_reports():
     assert all(method in table for method in METHODS)
     report = json.loads(format_json(rows))
     assert report["confidence"] == .95 and len(report["rows"]) == len(METHODS) * len(SCENARIOS)
-    base, oracle = (report["rows"][i]["metrics"] for i in (0, 4))
+    base, oracle = (report["rows"][i]["metrics"] for i in (0, len(METHODS)-1))
     assert base["recovery_pct"]["estimate"] is None and base["median_qp_ms"]["n"] == 0
     assert oracle["escalation_tpr_pct"]["n"] == oracle["escalation_fpr_pct"]["n"] == 50
     assert oracle["escalation_tpr_pct"]["estimate"] == oracle["escalation_fpr_pct"]["estimate"] == 100
@@ -266,13 +278,13 @@ def test_five_way_paired_benchmark_and_reports():
     assert base["time_to_safe_stop_s"]["n"] == 0
     assert oracle["time_to_safe_stop_s"]["n"] == 50
     assert oracle["time_to_safe_stop_s"]["estimate"] == pytest.approx(.1)
-    assert all(m["low"] <= m["estimate"] <= m["high"] for m in oracle.values() if m["n"])
+    assert all(m["lower"] <= m["estimate"] <= m["upper"] for m in oracle.values() if m["n"])
     with pytest.raises(ValueError, match="Duplicate"):
         format_json(rows[:1] * 2)
 
     # Seed IDs repeat across scenarios here. The pair key must include both.
-    pair = [(METHODS[3], METHODS[0])]
-    subset = [e for e in rows[:10] if e.method in pair[0]]
+    pair = [("sensorless_cbf_recovery", "unconstrained_bc")]
+    subset = [e for e in rows[:2*len(METHODS)] if e.method in pair[0]]
     tests = paired_tests(reversed(subset), pair)
     assert tests == paired_tests(subset, pair)
     escalation = next(t for t in tests if t["metric"] == "rase_escalated")
@@ -284,16 +296,84 @@ def test_five_way_paired_benchmark_and_reports():
         paired_tests(subset + subset[:1], pair)
 
 
-def test_rewind_commands_a_return_to_checkpoint():
-    class Jump:
-        rewind_threshold = split_conformal_threshold(np.zeros(200))
+@pytest.mark.parametrize("bound", [False, True])
+def test_nominal_and_adaptive_rmse_use_each_sample_including_terminal(bound):
+    class Observer:
+        def update(self, obs):
+            self.last_nominal_tension_N = obs.timestamp
+            return estimate(obs)
 
+        __call__ = update
+
+    class NoNetwork:
         def predict_chunk(self, state):
-            return np.tile([0.02 if state[0] else 0., 0., 0., .1], (5, 1))
+            raise AssertionError("Network accessed by rules-only method")
 
     env = MockEnv(FaultSpec())
-    result = run_episode("rewind_il", "nominal", env.fault, Jump(), env, estimate)
-    assert result.extra["rewinds"] == 1 and env.actions[-1][0][0] < 0
+    observer = Observer()
+    method = "strip_rules_only"
+    result = run_episode(method, "nominal", env.fault, NoNetwork(), env,
+                         observer.update if bound else observer, controller_factory(method))
+    assert result.force_rmse_N == pytest.approx(np.sqrt(.2 / 3))
+    expected = np.sqrt((0. + .1**2 + .1**2) / 3)
+    assert result.extra["nominal_force_rmse_N"] == pytest.approx(expected)
+    metrics = json.loads(format_json([result]))["rows"][0]["metrics"]
+    assert metrics["nominal_force_rmse_N"]["estimate"] == pytest.approx(expected)
+    assert metrics["completion_pct"] == pytest.approx(
+        dict(k=0, n=1, estimate=0., lower=0., upper=79.34506856))
+
+
+def test_methods_and_prespecified_comparisons():
+    from dvrk_tissue_recovery.bench.sweep import COMPARISONS
+
+    assert METHODS == ("unconstrained_bc", "raw_bc_cbf", "strip_rules_only", "reactive_admittance",
+                       "cbf_no_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
+    full = "sensorless_cbf_recovery"
+    assert COMPARISONS == [(full, method) for method in METHODS if method != full]
+
+
+def test_sweep_cli_writes_dev_report_with_frozen_revision(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from dvrk_tissue_recovery.bench import sweep
+
+    class Plant(MockEnv):
+        def __init__(self, fault, *, oracle, duration_s, tissue_mode):
+            super().__init__(fault)
+            self.oracle = oracle
+
+        def _sample(self):
+            sample = super()._sample()
+            obs = replace(sample.obs, oracle_tension_N=sample.traction_N if self.oracle else None)
+            return replace(sample, obs=obs)
+
+    # Keep the real CLI, pairing, estimators, controllers and report writers.
+    # Substitute the plant and auxiliary physics runs and execute in process.
+    monkeypatch.setattr(sweep, "TissueEnvironment", Plant)
+    monkeypatch.setattr(sweep, "ProcessPoolExecutor", lambda **kw: nullcontext(SimpleNamespace(map=map)))
+    monkeypatch.setattr(sweep, "scripted_demos", lambda: [(np.zeros((5, 11)), np.zeros((5, 4)))])
+    monkeypatch.setattr(sweep, "build", lambda **kw: SimpleNamespace(nflexvert=70))
+    counters = dict.fromkeys(sweep.COUNTERS, 0)
+    monkeypatch.setattr(sweep, "physics_summary", lambda: counters)
+    monkeypatch.setattr(sweep, "measure_release", lambda policy: dict(
+        immediate=counters, two_phase=counters, recoil_reduction_pct=0.))
+    output = tmp_path / "nested" / "dev.json"
+    sweep.main(["--fast", "1", "--hires", "1", "--seed", "1004", "--output", str(output)])
+    report = json.loads(output.read_text())
+    assert report["split"] == "dev"
+    assert (report["first_seed"], report["first_hires_seed"]) == (1004, 5004)
+    assert report["frozen_commit_sha"] == subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], text=True).strip()
+    assert isinstance(report["git_dirty"], bool)
+    assert "Wilson" in report["intervals"] and "Nominal RMSE" in sweep.summary_markdown(report)
+    for mesh in ("fast", "hires"):
+        assert len(report[mesh]["summary"]) == 7
+        for row in report[mesh]["summary"]:
+            assert row["metrics"]["nominal_force_rmse_N"]["n"] == 1
+        tests = [t for t in report[mesh]["paired_tests"] if t["metric"] == "completed"]
+        assert len(tests) == 6
+        assert all(t["test"] == "mcnemar" and "pvalue_holm" in t for t in tests)
 
 
 @pytest.mark.slow
@@ -414,7 +494,7 @@ def test_oracle_cannot_fall_back_to_evaluator_force():
             sample = super().reset()
             return replace(sample, obs=replace(sample.obs, oracle_tension_N=None))
 
-    method = "oracle_dv5_cbf_recovery"
+    method = "dv5_wrist_ft_cbf"
     env = Uninstrumented(FaultSpec())
     with pytest.raises(ValueError, match="instrumented observation"):
         run_episode(method, "nominal", env.fault, ActionChunkedBC(), env, estimate,
