@@ -383,7 +383,181 @@ Before the `v5.0-frozen` tag, this document may change only through a separate c
 
 | Date | Change | Reason | v5 dev results seen? |
 |---|---|---|---|
-| — | none | — | — |
+| 2026-12-31 | A1. Plant friction: sliding base 0.83 N plus a separate seal term | Reconcile with the code (10.1) | No, fixed before any closed-loop v5 episode |
+| 2026-12-31 | A2. `always_wide_margin` reserve 2.50 mm instead of 2.00 mm | Reconcile with the code (10.1) | Yes, the registration runs of 10.6 |
+| 2026-12-31 | A3. H3 selector options, and a retry budget of 2 in both H3 arms | Reconcile with the code (10.1) | Yes, the selector runs of 10.6 |
+| 2026-12-31 | A4. Blackout timer T_b = 0.90 s | Result of the rule in section 6.4 (10.2) | Yes, this is that result |
+| 2026-12-31 | A5. Continuous fault ranges, 3D shifts, new unseen mechanisms, wider material range | No gap or endpoint at a controller threshold (10.3) | T_b runs. For bar 2 also 48 vessel episodes |
+| 2026-12-31 | A6. Reduced execution plan | 57,240 episodes would take about 20 h (10.4) | Same |
+| 2026-12-31 | A7. Analysis sets and pass bars that follow from A5 and A6 | Same questions on fewer cells (10.5) | Same |
+| 2026-12-31 | A8. The free-space calibration also fits scales, an offset and the noise | Reconcile with the code (10.1) | Free-space runs only |
+
+Where these amendments differ from sections 2 to 7, the amendments hold. Everything else is unchanged.
+
+### 10.1 Reconciliation with the implementation (A1 to A3, A8)
+
+**A1, plant friction.** Section 6.2 put the 0.27 N high-speed seal term into the LuGre base (1.10 N). The plant keeps the seal separate:
+
+- Fc = 0.83 N × [0.60, 1.50]. 0.83 N is the sum of the v4 Coulomb and preload terms (0.45 + 0.38).
+- Seal drag = 0.27 N × [0.55, 1.55] × r / (1 + r), with r = (|v| / v₀)^p, v₀ in [2, 10] mm/s and p in [1.1, 1.9]. Each direction of travel has its own scale.
+- All other rows of the table are as registered.
+
+**A2, wide margin.** The reserve is 0.50 mm + 2.00 mm = 2.50 mm: the nominal reserve plus the largest registration error it is meant to cover. The reserve of `rgb_online` is still capped at 2.00 mm.
+
+**A3, H3 selector.** Section 6.6 described a staged regrasp, a lighter hold or a stop. The selector chooses between:
+
+- `retry`: the standard staged regrasp
+- `deeper_bite`: a 3.0 mm bite after a 6.5 mm clearance
+- `shift_site`: the standard bite, 1.5 mm further along the edge
+- a protective stop
+
+There is no lighter hold. **Both H3 arms get two regrasps**, because with one `shift_site` could not occur at all. Every other arm in the plan keeps the budget of 1.
+
+**The second regrasp will rarely matter.** From its start to a finished hold, a regrasp takes about 1.34 s, so in an episode of 2.6 s it must start by about 1.26 s. The slip comes at 0.55–0.80 s, and the first regrasp takes 0.64 s. On dev seeds the second regrasp was used in 3 selector-development episodes and recovered none. In effect H3 compares the first choice, `deeper_bite` or `retry`, with always `retry`. It does not test repeated selection.
+
+**A8, calibration.** Section 6.2 fits five coefficients and keeps the v4 scales. The code fits every parameter of a slightly different model:
+
+- loss = offset + preload × c + [coulomb + seal × exp(−|v| / v_seal)] × tanh(v / v_dir) + viscous × v, where c follows the direction of travel over the take-up length. The constant seal term is part of the Coulomb term.
+- **Also fitted:** the offset, the three scales, and the readout noise. The fit is nonnegative least squares inside a grid search over the scales.
+- **As registered:** the sweeps, the fit and validation seeds, the CRTK-only inputs and the acceptance test. The validation residual is 0.609 N, against 0.731 N for the v4 constants.
+
+| Frozen value | v5 | v4 |
+|---|---:|---:|
+| Take-up length | 0.338 mm | 0.25 mm |
+| Direction scale v_dir | 0.98 mm/s | 2.5 and 3.0 mm/s |
+| Seal scale v_seal | 1.18 mm/s | 8.0 mm/s |
+| Offset | −0.196 N | none |
+| Readout noise | 0.887 N | 0.89 N |
+
+The other coefficients are in `bench/friction_calibration_v5.json`. The held-out report stores the hash of that file.
+
+### 10.2 Blackout timer (A4)
+
+The rule of section 6.4 was run once: 80 dev seeds per candidate, `sensorless_cbf_recovery` staged on the mismatched plant, timer disabled.
+
+| Blackout | Completed | Yield | No-go |
+|---|---:|---:|---:|
+| 0.50 s | 79/80 | 0 | 0 |
+| 0.60 s | 80/80 | 0 | 0 |
+| 0.70 s | 79/80 | 0 | 0 |
+| 0.80 s | 79/80 | 0 | 0 |
+| 0.90 s | 80/80 | 0 | 0 |
+
+All candidates qualify, so **T_b = 0.90 s** for every method. The rule tried nothing longer. v4 used 0.70 s, so current code no longer reproduces the v4 blackout results. Use the v4 tag for those.
+
+### 10.3 Fault ranges (A5)
+
+These replace the ranges of sections 6.4 and 6.5. Each is one uniform interval. No endpoint equals the blackout timer, a vessel reserve, a slip-detector scale or a selector constant. `test_no_threshold_equals_a_v5_fault_boundary` and `test_no_v5_boundary_sits_on_a_recovery_or_registration_constant` check this. Two ranges start at 0.45 s, which is also the time limit of a safe unload. That limit counts from the stop, so it measures something else.
+
+| Family | Range | Stop required |
+|---|---|---|
+| `nominal` | no fault | no |
+| `wet_slip` | μ 0.090–0.140 | no |
+| `friable_yield` | stiffness × 0.85–1.15 | no |
+| `blackout`, replaces `transient_occlusion` and `prolonged_blackout` | 0.15–1.45 s | if longer than T_b |
+| `vessel_shift`, replaces `vessel_in_margin` and `vessel_out_of_margin` | 0–2.05 mm, uniform direction in 3D | no |
+| `catastrophic_slip` | μ 0.005–0.050 | yes |
+| `wet_friction_sweep` (OOD) | μ 0.05–0.25 | no |
+| `wet_friction_sweep` on the plant `mismatched_alt_seal` (OOD) | same faults, seal curve of section 6.5 | no |
+| `material_ood` (OOD) | stiffness × 0.65–1.45, thickness × 0.80–1.25 | no |
+| `creep_stick_slip` (unseen) | from 0.55–0.80 s, for 0.45–0.95 s, μ dips to 0.04–0.13 at 2.5–7 Hz and settles at 0.16–0.31 | no |
+| `partial_bite_loss` (unseen) | from 0.55–0.80 s, both blades pass 4–19% of their torque until the next bite | no |
+| `slip_during_occlusion` (unseen) | `wet_slip` friction, starting inside a blackout of 0.26–0.42 s that begins at 0.48–0.62 s | no |
+
+- **The unseen mechanisms** replace `ramped_friction_slip` and `single_pad_slip`. Only the plant was examined, with scripted pulls and no controller. Closed-loop runs before the freeze check only for crashes. The dev split of the runner leaves these families out.
+  - `partial_bite_loss` first weakened one blade. The other blade then flung the flap out of reach, and a scripted new bite held in 0 of 18 slips. With both blades weakened, 24 of 36 pulls slipped and the new bite held in 23.
+  - `slip_during_occlusion` first used blackouts of 0.35–0.85 s. In about three quarters of the draws, sight then returned too late for a regrasp to finish. The new times follow from the 1.26 s limit in 10.1. One limit remains: a bite lost completely in the dark is not reported as a slip when sight returns, unless the tool then moves relative to the edge. A low recovery rate in this family can therefore also mean a missed slip. All arms share this estimator.
+- **Alternative seal.** The observer keeps the calibration of the nominal seal on purpose. Both plants make the same draws, so one seed differs in the seal curve only.
+- **Material.** Both ranges contain the dev range as well as values outside it. The contact radius and the 2 g mass of the flap do not change with thickness.
+- **Overlay in the edge camera.** As in v4, the image for the tissue edge shows the translucent no-go zone. For shifts beyond about 1.8 mm toward the pull path the zone covers the edge, and the tracker can report a slip that did not happen. This affects about 1% of the shifts. In the trials examined, the tool had also entered the zone. The vessel tracker sees no overlay.
+- **Seeds.** The v5 blocks are in `V5_SPLIT_SEEDS`, not in `SPLIT_SEEDS` as section 3.4 says, so that the v4 sweep cannot reach them.
+
+### 10.4 Execution plan (A6)
+
+All arms use the staged regrasp. The plant is mismatched and the observer calibrated unless a row says otherwise. Registration is `v4_fixed` unless named.
+
+| Block | Arms | Cases | Seeds | Episodes |
+|---|---|---|---:|---:|
+| H1 and H4 | `sensorless_cbf_recovery`, `simple_backoff_stop`, `bc_cbf_recovery` | H1 set | 180 | 540 |
+| H2 | `rgb_online`, `v4_fixed` | `vessel_shift` | 180 | 360 |
+| H3 | selector, fixed regrasp, budget 2 | `wet_slip` | 180 | 360 |
+| Cost of registration | `rgb_online` | H1 set | 180 | 180 |
+| Registration references | `always_wide_margin`, `oracle_pose` | `vessel_shift` | 30 | 60 |
+| Observer | `sensorless_cbf_recovery` with the v4 constants (`mismatched_uncalibrated`) | H1 set | 30 | 30 |
+| Required stops | `sensorless_cbf_recovery` | `blackout`, `catastrophic_slip` | 30 | 60 |
+| OOD friction and material | H1 arms | two families | 30 | 120 |
+| OOD seal | H1 arms | `wet_friction_sweep` on `mismatched_alt_seal` | 30 | 60 |
+| Unseen slips | H1 arms | three families | 30 | 180 |
+| **Total** | | | | **1,950** |
+
+- **180 seeds** are 8000–8119 fast and 9000–9059 hires, so every primary hypothesis keeps 180 paired episodes. **30 seeds** are 8000–8019 and 9000–9009.
+- An episode that two blocks share runs once. Over eight sets of reserved draw-only IDs that left 1,853 to 1,881 unique episodes.
+- **H1 set.** Seed *s* contributes one family it can complete. The families are `nominal`, `wet_slip`, `friable_yield`, `blackout` and `vessel_shift`, without `blackout` if its draw exceeds T_b. The choice is number (s − s0) mod (count of families left). It depends on the drawn fault only.
+- **Run time.** The check in 10.6 ran 35 episodes per minute with 8 workers while other jobs shared the machine. At that rate the plan takes about **54 min**. Each episode used 10.1 s of CPU, so an idle machine should need about 40 min. The aim was 10 to 20 min. That would leave 90 to 125 pairs per hypothesis and none of the secondary cells, so the 180 pairs were kept instead.
+- **Command.** `python -m dvrk_tissue_recovery.bench.v5_runner --split test`, from a clean checkout of `v5.0-frozen`. The runner refuses uncommitted source, a commit without the tag, a subset of the held-out seeds, and an existing report. `--allow-dirty` and `--allow-untagged` lift the first two and are recorded in the report. The dev report must therefore be committed before the tag is set.
+- **Interruptions.** After a crash the same command resumes from its checkpoint, at the same clean commit only. The report states how many episodes were resumed.
+
+**What this gives up.** v5 no longer runs the direct regrasp, the `matched` plant, the single-channel estimators, `qp_supervisor_direct`, `dv5_wrist_ft_cbf`, or H3 on the OOD families. It also drops two analyses that need all six recoverable scenarios on every seed: the 12 per-scenario tests and the 1,080-trial sensitivity analysis of H1. It therefore cannot make claims about staged against direct regrasps, about sensing itself, about the matched plant, or about H1 within one scenario. If bar 1 fails, the staged-vs-direct sentence of section 7 is replaced by a statement that v5 did not test it.
+
+### 10.5 Analysis and pass bars (A7)
+
+**Analysis sets.** Event conditioning follows section 5.4.
+
+| ID | Analysis set | Expected N | Smallest effect at 80% power, p01 = 1% |
+|---|---|---:|---:|
+| H1, H4 | H1 set | 180 | 7.7 points |
+| H2 | `vessel_shift` trials with a transverse shift above 0.50 mm | about 114 of 180 | 11.0 points |
+| H3 | `wet_slip` trials that slipped in both arms | ≤ 180 | as in section 4.5 |
+
+- **H2** conditions on the shift across the vessel, as registered. A shift along the vessel does not change the clearance. The same test on all trials with a 3D shift above 0.50 mm is reported beside it. For a drop of 20 points, power at N = 114 is above 0.99 for p01 up to 1%, and 0.93 at p01 = 5%.
+- **H3** counts a failed episode as slipped. The pair is still left out if its partner finished without a slip, and the number of such pairs is reported.
+- **Secondary cells** have 30 pairs, where only differences of about 34 points reach 80% power. They are descriptive. Their Holm families are registration (3 tests), observer (1), OOD and unseen (6) and seal (1).
+- **Registration** is smaller still. The two entry tests use only out-of-margin trials, 15 to 22 of the 30, and detect only differences of about 45 to 60 points. The completion test against `always_wide_margin` uses the rest, as registered, so it has almost no power. The same comparison on all 30 is shown without adjustment.
+- **H1 without `blackout`** is reported beside H1, for the reason in section 5.2.
+- **Forces** (peak traction, force-time product, force RMSE) are paired differences with a bootstrap interval and an unadjusted Wilcoxon p for the arms of H1 to H4. Pairs with a failed episode are counted but have no value. Time to safe stop is given for the required stops.
+- Each seed enters a test once, and bars 4 and 5 likewise. Only the main part of bar 6 pools several episodes per seed. It keeps the seed bootstrap of section 5.3, or the exact bound on the share of seeds if nothing yields.
+- A failed episode is one with an exception, a time-out, a metric that is not finite, any QP failure, including during a latched stop, or one that kills its worker process twice. If a stop was required, it counts as no stop.
+- Trouble with the machine is not an episode result. The run stops on a memory, file or import error, and after 80 failures in a row, which are then not recorded.
+- **A conclusion** is "A better", "B better" or "not shown", plus "underpowered" for H3. The rule of section 3.3 applies if any of these changes.
+- **Blackout stop rates** still measure conformance with the timer, not detection.
+
+**Pass bars.**
+
+| # | Change |
+|---|---|
+| 1, 3 | None |
+| 2 | Still at most 30.0%, now required **twice**: over all out-of-margin trials, and over those within ±60° of the pull path (about 40 trials) |
+| 4 | Over the H1 set without out-of-margin shifts, one trial per seed instead of 900 pairs, against `v4_fixed` only |
+| 5 | Over the H1 set: at most 9/180 for each arm instead of 54/1080 |
+| 6 | Main scenarios: zero events in every run of either arm. OOD: 30 pairs per family |
+
+**Why bar 2 is required twice.** The 30% limit was set against 83.3% for shifts toward the pull path. When the direction is uniform most shifts are harmless: on 48 fast dev seeds `v4_fixed` itself entered in 11 of 37 out-of-margin trials (29.7%) and would have met the bar. Toward the path it entered in 9 of 13.
+
+With fewer trials, bars 4 to 6 are less precise than registered. Their intervals are reported with them.
+
+### 10.6 v5 dev results seen before the freeze
+
+This table was rebuilt from the saved session logs. They show no simulation of a held-out seed, apart from the old exposure in section 3.3.
+
+| Runs | Dev seeds | What they set |
+|---|---|---|
+| Free-space sweeps, jaws open | 4000–4059, 4500–4519 | the friction calibration (A8) |
+| Registration: camera frames from 20 episodes, then 99 closed-loop episodes without a slip | 4000–4017, 4500–4501 | the vessel tracker, including its 0.15 mm systematic error |
+| Selector: 79 closed-loop wet slips, μ 0.01–0.14 | 4000–4019 | the light-slip limits of the selector, after the first 14 seeds |
+| Code review and unit tests: single episodes with slips, shifts or stops, number not recorded | mostly 4000–4031 | bug fixes |
+| Blackout timer: 400 episodes (10.2) | 4000–4059, 4500–4519 | T_b |
+| 48 `vessel_shift` episodes with `v4_fixed` | 4000–4047 | the second half of bar 2 |
+| Scripted pulls without a controller | 10 seeds per mechanism, then v4 seeds | the form and range of `partial_bite_loss` |
+| End-to-end check of the runner: 167 episodes, 0 failed | 4000–4005, 4500–4502 | nothing in the design, see below |
+
+**What these runs suggest about the hypotheses.** The numbers are small and exploratory.
+
+- **H1:** in the end-to-end check `sensorless_cbf_recovery` completed 6 of 9 and `simple_backoff_stop` 8 of 9. Both extra losses were wet slips in which the first never started a regrasp.
+- **H2:** with shifts of 0.8–1.5 mm toward the pull path, `v4_fixed` entered in 16 of 16 trials and `rgb_online` in 0 of 16. `rgb_online` completed 10 of those 16.
+- **H3:** the selector and the fixed regrasp recovered exactly the same trials in all 29 selector pairs (16 with a budget of 1, 13 with 3) and all 9 pairs of the end-to-end check (budget 2). These data give no sign of an advantage.
+- **H4:** `bc_cbf_recovery` completed 7 of 9 and the reference 6 of 9.
+
+After the end-to-end check, no hypothesis, arm, threshold or range of a family in that check was changed. A code review at the same time led to the new forms of the two unseen mechanisms in 10.3, which the dev split leaves out. It also corrected the analysis code where it departed from sections 3.3 and 5.2 to 5.5, and completed this section.
 
 ## Appendix: power calculation
 
