@@ -5,11 +5,12 @@ from .cbf_qp import (
     SphereFixture,
 )
 from .recovery import REGRASP_MODES, RecoveryMachinery, RegraspMode
+from .registration import REGISTRATION_MODES, RegistrationMode, VesselRegistration
 from .safety_fsm import SafetySupervisor
 from .strip import StripController
 
 __all__ = [
-    "CapsuleFixture", "CylinderFixture", "PlaneFixture", "QPResult", "ReleasePhase",
-    "REGRASP_MODES", "RecoveryMachinery", "RegraspMode", "RobustISSfCBFQP", "SafetySupervisor",
-    "SphereFixture", "StripController",
+    "CapsuleFixture", "CylinderFixture", "PlaneFixture", "QPResult", "REGISTRATION_MODES",
+    "REGRASP_MODES", "RecoveryMachinery", "RegistrationMode", "RegraspMode", "ReleasePhase",
+    "RobustISSfCBFQP", "SafetySupervisor", "SphereFixture", "StripController", "VesselRegistration",
 ]

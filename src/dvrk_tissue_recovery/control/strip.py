@@ -7,8 +7,11 @@ from math import exp
 import numpy as np
 
 from ..contracts import CBFCommand, RecoveryAction, RegimeEstimate, SafetyTier
-from .cbf_qp import CapsuleFixture, RobustISSfCBFQP
+from .cbf_qp import RobustISSfCBFQP
 from .recovery import HOLD_M, MountTracker, RecoveryMachinery, RegraspMode
+from .registration import (
+    NOMINAL_RESERVE_M, RegistrationMode, VesselRegistration, vessel_fixture,
+)
 from .safety_fsm import SafetySupervisor
 
 
@@ -17,8 +20,7 @@ def _strip_qp():
     return RobustISSfCBFQP(
         F_max=3.5, K_eff=155., eps_max=.35, strain_reserve_m=.0002,
         alpha_force=3., issf_gain=2e-6,
-        fixtures=[CapsuleFixture([-.0036, -.021, .1124], [-.0036, .021, .1124], .0043)],
-        nogo_reserve_m=0.00050, fixture_dt_s=.01, registration_m=(0., 0., 0.))
+        fixtures=[vessel_fixture()], nogo_reserve_m=NOMINAL_RESERVE_M, fixture_dt_s=.01, registration_m=(0., 0., 0.))
 
 
 class RawBCFilter:
@@ -146,18 +148,22 @@ class StripController:
     left: they are one controller under two names, and their episodes must be
     identical. Use the duplicate as a determinism check, never as a second
     piece of evidence.
+
+    `registration_mode` sets the pose and the reserve of the vessel barrier.
     """
 
     HOLD_M = HOLD_M
 
     def __init__(self, recovery: bool, *, regrasp_mode: RegraspMode | None = None,
-                 staged_regrasp: bool | None = None):
+                 staged_regrasp: bool | None = None,
+                 registration_mode: RegistrationMode = "v4_fixed"):
         if staged_regrasp is not None:
             # v4 spelling of the same choice.
             if regrasp_mode is not None:
                 raise ValueError("Pass regrasp_mode or staged_regrasp, not both")
             regrasp_mode = "staged" if staged_regrasp else "direct"
         self.qp = _strip_qp()
+        self.registration = VesselRegistration(self.qp, registration_mode)
         self.mount = MountTracker()
         self.supervisor = (SafetySupervisor.for_mode(self.qp, regrasp_mode or "staged")
                            if recovery else None)
@@ -166,12 +172,14 @@ class StripController:
     def operator_reset(self):
         if self.supervisor is not None:
             self.supervisor.operator_reset()
+        self.registration.reset()
         self.mount.reset()
         self.home_z = None
         self.bowing = False
         self.yielded = False
 
     def __call__(self, obs, est, action, *, unrecoverable_fault=False):
+        self.registration.update(obs)
         offset, speed = self.mount.update(obs)
         if self.home_z is None:
             self.home_z = obs.ee_pose[2, 3]

@@ -57,6 +57,17 @@ class VisualEdgeObservation:
 
 
 @dataclass(frozen=True)
+class VesselObservation:
+    """Vessel registration from endoscope pixels and the camera calibration."""
+
+    timestamp: float
+    center_m: NDArray[np.float64]  # shape (3,) estimated middle of the trunk in world frame
+    std_m: float  # worst standard deviation across the trunk, never below the error floor
+    confidence: float  # [0, 1], falls smoothly when the view degrades
+    capture_timestamp_s: float | None = None
+
+
+@dataclass(frozen=True)
 class CRTKObservation:
     """Complete observation delivered to perception/control via CRTK + vision.
 
@@ -75,6 +86,9 @@ class CRTKObservation:
     jaw_effort: float  # scalar motor-side jaw effort [N*m]
     visual_edge: VisualEdgeObservation
     oracle_tension_N: float | None = None  # ONLY used in explicit da Vinci 5 / oracle ablation
+    vessel: VesselObservation | None = None  # ONLY published for registration_mode="rgb_online"
+    # Simulator truth, ONLY published for registration_mode="oracle_pose".
+    oracle_vessel_center_m: NDArray[np.float64] | None = None
 
 
 @dataclass(frozen=True)

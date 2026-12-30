@@ -6,6 +6,7 @@ from .observer import (
     TractionEstimate, freespace_residual_N, freespace_sweep, identify_friction_from_freespace,
 )
 from .rgb_tracker import RGBEdgeTracker
+from .vessel_tracker import RGBVesselTracker
 
 __all__ = [
     "DisturbanceObserver",
@@ -14,6 +15,7 @@ __all__ = [
     "OBSERVER_MODES",
     "ObserverMode",
     "RGBEdgeTracker",
+    "RGBVesselTracker",
     "RecursiveLeastSquares",
     "SensorlessMultimodalEstimator",
     "TractionEstimate",

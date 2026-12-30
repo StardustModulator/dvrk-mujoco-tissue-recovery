@@ -12,8 +12,8 @@ from ..contracts import FaultSpec, RecoveryAction, RegimeEstimate
 from .calibration import load_calibration
 from .demo import Telemetry, render_split_screen_video, tissue_perimeter
 from .harness import (
-    FACTORIAL_METHODS, REGRASP_MODES, SEEDS_PER_MESH, Sample, generate_scenarios, mesh_seeds,
-    run_benchmark, run_episode, run_factorial,
+    FACTORIAL_METHODS, REGISTRATION_METHODS, REGRASP_MODES, SEEDS_PER_MESH, Sample,
+    generate_scenarios, mesh_seeds, run_benchmark, run_episode, run_factorial,
 )
 from .policy import ActionChunkedBC, scripted_demos
 
@@ -35,7 +35,8 @@ class TissueEnvironment:
     """Expose the 100 Hz observation stream and separately score 2 kHz dynamics."""
 
     def __init__(self, fault: FaultSpec, duration_s: float = DURATION_S, tissue_mode: str = "fast",
-                 *, oracle: bool = False, plant_model: str = "matched"):
+                 *, oracle: bool = False, plant_model: str = "matched",
+                 registration_mode: str = "v4_fixed"):
         from ..sim import DVRKTissueEnv
         from ..sim.faults import BenchmarkFault
 
@@ -50,7 +51,9 @@ class TissueEnvironment:
                 or (fault.wet_slip and fault.wet_slip_mu <= .05))
 
         self.env = DVRKTissueEnv(tissue_mode, fault_spec=fault, control_dt=1 / CONTROL_HZ, oracle=oracle,
-                                 plant_model=plant_model)
+                                 plant_model=plant_model,
+                                 track_vessel=registration_mode == "rgb_online",
+                                 vessel_oracle=registration_mode == "oracle_pose")
         self.fault = fault
         self.duration_s = duration_s
 
@@ -98,7 +101,7 @@ V4_REGRASP_MODES = {
 }
 
 
-def controller_factory(method, *, regrasp_mode=None):
+def controller_factory(method, *, regrasp_mode=None, registration_mode="v4_fixed"):
     """Build one controller. All five factorial methods accept either regrasp mode.
 
     They share the budget, timers and stop at any mode, including the v4 default,
@@ -106,11 +109,14 @@ def controller_factory(method, *, regrasp_mode=None):
     """
     from ..control.strip import RawBCFilter, ReactiveAdmittance, SimpleBackoffStop, StripController
 
+    if registration_mode != "v4_fixed" and method not in REGISTRATION_METHODS:
+        raise ValueError(f"{method!r} has no vessel barrier to register")
     if method in V4_REGRASP_MODES:
         mode = V4_REGRASP_MODES[method] if regrasp_mode is None else regrasp_mode
         if method == "simple_backoff_stop":
             return SimpleBackoffStop(mode)
-        return StripController(recovery=True, regrasp_mode=mode)
+        return StripController(recovery=True, regrasp_mode=mode,
+                               registration_mode=registration_mode)
     if regrasp_mode is not None:
         raise ValueError(f"{method!r} does not take a regrasp mode")
     if method == "unconstrained_bc":
@@ -138,7 +144,8 @@ def run_integrated(n_seeds=100, seed=0, *, policy=None, duration_s=DURATION_S, t
 def run_integrated_factorial(n_seeds=1, seed=0, *, policy=None, methods=FACTORIAL_METHODS,
                              regrasp_modes=REGRASP_MODES, scenarios=None, duration_s=DURATION_S,
                              tissue_mode="fast", sensorless_mode="fused_sensorless",
-                             plant_model="mismatched", observer_mode="calibrated", friction=None):
+                             plant_model="mismatched", observer_mode="calibrated", friction=None,
+                             registration_mode="v4_fixed"):
     """Cross each seed and scenario with methods x regrasp_modes on the simulated plant.
 
     The defaults are the primary v5 condition. See PLANT_CONDITIONS for the
@@ -156,7 +163,7 @@ def run_integrated_factorial(n_seeds=1, seed=0, *, policy=None, methods=FACTORIA
              if scenarios is None or case[0] in scenarios]
     rows = run_factorial(factory, estimators, controller_factory, policy, cases,
                          methods=methods, regrasp_modes=regrasp_modes,
-                         sensorless_mode=sensorless_mode)
+                         sensorless_mode=sensorless_mode, registration_mode=registration_mode)
     for row in rows:
         row.extra.update(plant_model=plant_model, observer_mode=observer_mode)
     return rows

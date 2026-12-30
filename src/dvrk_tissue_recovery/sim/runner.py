@@ -1,14 +1,16 @@
 """Clocked Classic PSM environment with a sensorless CRTK observation boundary."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 
 import mujoco as mj
 import numpy as np
 
-from ..contracts import CRTKObservation, FaultSpec, VisualEdgeObservation
+from ..contracts import CRTKObservation, FaultSpec, VesselObservation, VisualEdgeObservation
 from ..crtk import CRTKArm
 from ..perception.rgb_tracker import RGBEdgeTracker, perturb_rgb
+from ..perception.vessel_tracker import RGBVesselTracker
 from .disturbance import AXIAL, PlantModel, TransmissionDisturbance
 from .evaluator import GroundTruthEvaluator, pad_forces
 from .faults import FaultInjector
@@ -26,7 +28,9 @@ class DVRKTissueEnv:
 
     def __init__(self, tissue_mode: str = "fast", *, fault_spec: FaultSpec = FaultSpec(),
                  seed: int | None = None, control_dt: float = .01, oracle: bool = False,
-                 plant_model: PlantModel = "matched"):
+                 plant_model: PlantModel = "matched", track_vessel: bool = False,
+                 vessel_oracle: bool = False):
+        """`track_vessel` publishes a registration from pixels, `vessel_oracle` the truth."""
         self.tissue_mode = tissue_mode
         self.model = m = build(tissue_mode=tissue_mode)
         if (m.joint("mount_y").id != MOUNT or
@@ -63,6 +67,10 @@ class DVRKTissueEnv:
         self._camera_axes = d.cam_xmat[cam].reshape(3, 3).copy()
         self._fovy = float(m.cam_fovy[cam])
         self._tracker = RGBEdgeTracker(self._camera_pos, self._camera_axes, self._fovy)
+        self._envelope = m.geom("no_go").id
+        self.vessel_oracle = vessel_oracle
+        self._vessel_tracker = (RGBVesselTracker(self._camera_pos, self._camera_axes, self._fovy)
+                                if track_vessel else None)
         self.evaluator = GroundTruthEvaluator(m, d)
         self.reset(seed=seed)
 
@@ -91,6 +99,8 @@ class DVRKTissueEnv:
         if self.evaluator.plastic_max != 0.:
             raise RuntimeError("Nonzero plastic strain after reset")
         self._tracker.reset()
+        if self._vessel_tracker is not None:
+            self._vessel_tracker.reset()
         self._image_rng = np.random.default_rng(np.random.SeedSequence([spec.seed, 1]))
         self._frame_index = -1
         return self._publish_observation()
@@ -164,7 +174,10 @@ class DVRKTissueEnv:
             # Sample the physical pad resultant independently of scoring.
             # The DV5 estimator models the sensor's readout noise.
             force, *_ = pad_forces(self.model, self.data, self._pads, self._wrench)
-            return replace(obs, oracle_tension_N=force)
+            obs = replace(obs, oracle_tension_N=force)
+        if self.vessel_oracle:
+            # The privileged upper bound. It never passes through the tracker.
+            obs = replace(obs, oracle_vessel_center_m=self.data.geom_xpos[self._envelope].copy())
         return obs
 
     def _blackout(self, time: float) -> bool:
@@ -190,6 +203,17 @@ class DVRKTissueEnv:
             finally:
                 vis.offwidth, vis.offheight = size
             self._sensor_renderer.scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = 0
+        exposure = deepcopy(self._image_rng)
+        self.camera_rgb = perturb_rgb(self._render_sensor(), self._image_rng, blackout=dark)
+        if self._vessel_tracker is not None:
+            # The same exposure and noise without the translucent no-go envelope,
+            # which is an overlay that no endoscope would see. The edge tracker
+            # keeps its v4 pixels, so registration modes differ in nothing else.
+            self.vessel_rgb = perturb_rgb(self._render_sensor(envelope=False), exposure, blackout=dark)
+            self._vessel_tracker.update(self.vessel_rgb, time)
+        return self._tracker.update(self.camera_rgb, time)
+
+    def _render_sensor(self, *, envelope: bool = True) -> np.ndarray:
         renderer = self._sensor_renderer
         renderer.update_scene(self.data, camera="endoscope", scene_option=self._options)
         for view in renderer.scene.camera:
@@ -198,8 +222,14 @@ class DVRKTissueEnv:
             view.forward[:] = -self._camera_axes[:, 2]
             view.frustum_top = view.frustum_near * np.tan(np.deg2rad(self._fovy) / 2)
             view.frustum_bottom = -view.frustum_top
-        self.camera_rgb = perturb_rgb(renderer.render(), self._image_rng, blackout=dark)
-        return self._tracker.update(self.camera_rgb, time)
+        if not envelope:
+            for geom in renderer.scene.geoms[:renderer.scene.ngeom]:
+                if geom.objtype == mj.mjtObj.mjOBJ_GEOM and geom.objid == self._envelope:
+                    geom.rgba[3] = 0.
+        return renderer.render()
+
+    def _registration(self, time: float) -> VesselObservation | None:
+        return None if self._vessel_tracker is None else self._vessel_tracker.sample(time)
 
     def _observe(self) -> CRTKObservation:
         m, d = self.model, self.data
@@ -223,7 +253,8 @@ class DVRKTissueEnv:
         visual = self._vision(time)
         return CRTKObservation(time, jp, jv, jf, self.arm.measured_cp(False),
                                self.arm.measured_cv(False),
-                               float(jaw[0]), float(speed[0]), float(effort[0]), visual)
+                               float(jaw[0]), float(speed[0]), float(effort[0]), visual,
+                               vessel=self._registration(time))
 
     def render_rgb(self, width: int = 640, height: int = 480) -> np.ndarray:
         """Return the latest 192×144 sensor image or render a presentation view."""

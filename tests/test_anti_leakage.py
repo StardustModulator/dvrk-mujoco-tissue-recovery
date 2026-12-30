@@ -1,6 +1,6 @@
 """Check the sensing boundary and split integrity without running held-out trials."""
 import ast
-from dataclasses import astuple, replace
+from dataclasses import astuple, dataclass, replace
 import inspect
 from itertools import combinations
 import json
@@ -17,12 +17,14 @@ from dvrk_tissue_recovery.bench.calibration import (
 )
 from dvrk_tissue_recovery.bench.harness import SCENARIOS, SPLIT_SEEDS, mesh_seeds
 from dvrk_tissue_recovery.bench.sweep import _allocation
+from dvrk_tissue_recovery.contracts import FaultSpec
+from dvrk_tissue_recovery.control import registration as registration_module
 from dvrk_tissue_recovery.perception import (
     FrictionModel, GeneralizedMomentumObserver, freespace_residual_N, freespace_sweep,
     identify_friction_from_freespace,
 )
 from dvrk_tissue_recovery.perception import estimator as estimator_module, observer as observer_module
-from dvrk_tissue_recovery.sim import disturbance as plant_module
+from dvrk_tissue_recovery.sim import DVRKTissueEnv, disturbance as plant_module, runner as runner_module
 from dvrk_tissue_recovery.sim.disturbance import AXIAL, PLANT_MODELS, TransmissionDisturbance
 from dvrk_tissue_recovery.sim.scene import build
 
@@ -494,6 +496,94 @@ def test_default_factorial_runs_the_primary_plant_and_observer(monkeypatch):
     assert observer.friction == load_calibration()
 
 
+# --- Online vessel registration may use pixels and the camera calibration only.
+
+TRUE_POSE = {"geom_xpos", "geom_xmat", "geom_pos", "vessel_shift_xyz_m", "vessel_shift_m",
+             "nogo_center_m", "nogo_clearance_m", "min_clearance_m", "oracle_vessel_center_m", "evaluator"}
+
+
+@dataclass(frozen=True)
+class _MovedVessel(FaultSpec):
+    vessel_shift_xyz_m: tuple[float, float, float] = (0., 0., 0.)
+
+
+def _names(node):
+    """Attributes, names, keywords and strings, which also covers getattr."""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Attribute):
+            yield n.attr
+        elif isinstance(n, ast.Name):
+            yield n.id
+        elif isinstance(n, ast.keyword) and n.arg:
+            yield n.arg
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+            yield n.value
+
+
+def test_no_registration_source_names_the_true_vessel_pose():
+    for path in (PACKAGE / "perception").rglob("*.py"):
+        assert TRUE_POSE.isdisjoint(_names(ast.parse(path.read_text()))), path
+    # Only the oracle branch of one control module may name the instrument.
+    for path in (PACKAGE / "control").rglob("*.py"):
+        used = TRUE_POSE & set(_names(ast.parse(path.read_text())))
+        assert used <= ({"oracle_vessel_center_m"} if path.stem == "registration" else set()), path
+    runner = {n.name: n for n in ast.walk(ast.parse(Path(runner_module.__file__).read_text()))
+              if isinstance(n, ast.FunctionDef)}
+    for name in ("_vision", "_render_sensor", "_registration", "_observe"):
+        assert TRUE_POSE.isdisjoint(_names(runner[name])), name
+    assert "oracle_vessel_center_m" in set(_names(runner["_publish_observation"]))
+
+
+def test_online_registration_follows_the_pixels_and_not_the_simulator(monkeypatch):
+    """Show the tracker one vessel while the simulator holds another."""
+    shown, actual = np.array([.0012, 0., .0004]), np.array([-.0010, 0., -.0008])
+    env = DVRKTissueEnv(track_vessel=True)
+    try:
+        def observe(shift):
+            env.reset(_MovedVessel(seed=4000, vessel_shift_xyz_m=tuple(shift)))
+            return [env.step_cartesian_velocity(np.zeros(3), .24).vessel for _ in range(8)]
+
+        frames, render = [], env._render_sensor
+        monkeypatch.setattr(env, "_render_sensor",
+                            lambda **kwargs: frames.append(render(**kwargs).copy()) or frames[-1])
+        honest = observe(shown)
+        # Replay those exact pixels with the vessel somewhere else, and with every
+        # privileged pose and score made unreadable at the moment of sensing.
+        replay = iter(frames)
+        zone = np.append(env.faults._vessel, env.model.geom("no_go").id)
+
+        def replayed(**kwargs):
+            env.data.geom_xpos[zone] = np.nan
+            return next(replay)
+
+        monkeypatch.setattr(env, "_render_sensor", replayed)
+        monkeypatch.setattr(env.evaluator, "_clearance", lambda: 1.)
+        misled = observe(actual)
+        for a, b in zip(honest, misled, strict=True):
+            np.testing.assert_array_equal(a.center_m, b.center_m)
+            assert (a.std_m, a.confidence) == (b.std_m, b.confidence)
+        error = misled[-1].center_m - registration_module.NOMINAL_CENTER_M - shown
+        assert np.hypot(error[0], error[2]) < .00035
+    finally:
+        env.close()
+
+
+def test_only_the_oracle_flag_publishes_the_true_vessel_pose():
+    fault = _MovedVessel(seed=4000, vessel_shift_xyz_m=(.001, 0., 0.))
+    for mode in registration_module.REGISTRATION_MODES:
+        adapter = integration.TissueEnvironment(fault, .05, registration_mode=mode)
+        try:
+            obs = adapter.reset().obs
+            assert (obs.vessel is not None) == (mode == "rgb_online"), mode
+            assert (obs.oracle_vessel_center_m is not None) == (mode == "oracle_pose"), mode
+            if mode == "oracle_pose":
+                np.testing.assert_allclose(
+                    obs.oracle_vessel_center_m - registration_module.NOMINAL_CENTER_M,
+                    fault.vessel_shift_xyz_m, atol=1e-9)
+        finally:
+            adapter.close()
+
+
 # --- Plant draws must say nothing about fault draws.
 
 # Reserved in the pre-registration for draws only. Nothing here is simulated.
@@ -632,6 +722,8 @@ def _thresholds():
         found.update({
             f"{method} blackout timer": shared.occlusion_timeout_s,
             f"{method} vessel reserve": shared.qp.nogo_reserve_m})
+    found.update({"wide vessel reserve": registration_module.WIDE_RESERVE_M,
+                  "online vessel reserve limit": registration_module.MAX_ONLINE_RESERVE_M})
     tracker = ast.parse(inspect.getsource(estimator_module._GraspTracker))
     scales = {node.right.value for assign in ast.walk(tracker) if isinstance(assign, ast.Assign)
               and getattr(assign.targets[0], "id", None) == "relative_motion"

@@ -70,6 +70,8 @@ def _matches(e, scenario, fault, arm, *, require_channel=False):
     observed = e.extra.get("perception_mode")
     return ((e.scenario, e.seed, e.method, e.extra["requires_stop"]) ==
             (scenario, fault.seed, method, fault.requires_stop)
+            # These sweeps run the v4 barrier only, never a registered or true pose.
+            and e.extra.get("registration_mode", "v4_fixed") == "v4_fixed"
             and (observed == channel or (observed is None and not require_channel
                                          and arm in METHODS)))
 
