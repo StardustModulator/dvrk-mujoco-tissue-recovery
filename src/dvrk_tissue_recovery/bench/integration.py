@@ -85,7 +85,7 @@ def controller_factory(method):
         return SimpleBackoffStop()
     if method == "cbf_no_recovery":
         return StripController(recovery=False)
-    if method == "strip_rules_only":
+    if method == "qp_supervisor_direct":
         return StripController(recovery=True, staged_regrasp=False)
     if method in ("bc_cbf_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
         return StripController(recovery=True)

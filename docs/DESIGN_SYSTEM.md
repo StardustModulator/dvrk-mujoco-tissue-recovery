@@ -70,8 +70,8 @@ Great engineering deserves an interface that looks like a classic technical note
 
 ---
 
-## 5. Mandatory Council UI/UX Review Checklist
-Every 7-bot council audit must verify:
+## 5. UI/UX Review Checklist
+Check every UI, figure and video change for:
 1. **5-Second Clarity:** Does the main screen / demo frame / plot immediately highlight the core engineering claim?
 2. **Design-System Adherence:** Warm drafting-paper palette, crisp ink-line hierarchy, Anthropic Sans / humanist sans + monospace tabular telemetry, zero generic dark-mode slop?
 3. **Visual Legibility:** No clipped text, overlapping labels, microscopic fonts, or visually confusing 3D scenes (e.g., opaque blobs hiding the mechanism)?

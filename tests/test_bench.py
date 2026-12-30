@@ -216,7 +216,7 @@ def estimate(obs):
     return EstimatorOutput(obs.timestamp, 0., .1, .01, 0., 0., RegimeEstimate.ELASTIC, True)
 
 
-SUPERVISED = ("bc_cbf_recovery", "strip_rules_only", "simple_backoff_stop",
+SUPERVISED = ("bc_cbf_recovery", "qp_supervisor_direct", "simple_backoff_stop",
               "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
 
 
@@ -316,7 +316,7 @@ def test_paired_benchmark_and_reports():
 
 
 @pytest.mark.parametrize("bound", [False, True])
-@pytest.mark.parametrize("method", ["strip_rules_only", "sensorless_cbf_recovery", "cbf_no_recovery",
+@pytest.mark.parametrize("method", ["qp_supervisor_direct", "sensorless_cbf_recovery", "cbf_no_recovery",
                                     "simple_backoff_stop", "reactive_admittance"])
 def test_nominal_and_adaptive_rmse_use_each_sample_including_terminal(bound, method):
     class Observer:
@@ -328,7 +328,7 @@ def test_nominal_and_adaptive_rmse_use_each_sample_including_terminal(bound, met
 
     class NoNetwork:
         def predict_chunk(self, state):
-            raise AssertionError("Network accessed by rules-only method")
+            raise AssertionError("Network accessed by a scripted method")
 
     env = MockEnv(FaultSpec())
     observer = Observer()
@@ -346,7 +346,7 @@ def test_nominal_and_adaptive_rmse_use_each_sample_including_terminal(bound, met
 def test_methods_and_prespecified_comparisons():
     from dvrk_tissue_recovery.bench.sweep import COMPARISONS
 
-    assert METHODS == ("unconstrained_bc", "raw_bc_cbf", "bc_cbf_recovery", "strip_rules_only",
+    assert METHODS == ("unconstrained_bc", "raw_bc_cbf", "bc_cbf_recovery", "qp_supervisor_direct",
                        "reactive_admittance", "simple_backoff_stop",
                        "cbf_no_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
     full = "sensorless_cbf_recovery"

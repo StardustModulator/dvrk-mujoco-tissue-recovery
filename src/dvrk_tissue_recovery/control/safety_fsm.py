@@ -155,7 +155,7 @@ class SafetySupervisor:
                     speed = np.clip(30. * (travel + self.regrasp_depth_m), -.02, .036)
                 jaw = _ramp(self._jaw_start, self.jaw_open_rad, phase / .15)
             else:
-                # Direct return used by the original rules-only comparator.
+                # Direct return used by the qp_supervisor_direct comparator.
                 speed = np.clip(35. * (travel + self.regrasp_depth_m), -.02, .036)
                 jaw = _ramp(self._jaw_start, self.jaw_open_rad, (phase - .1) / .2)
             velocity -= axis * speed

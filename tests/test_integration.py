@@ -251,7 +251,7 @@ def test_strip_fusion_responds_to_motor_jaw_and_visual_channels():
 
 
 @pytest.mark.parametrize("scenario", UNRECOVERABLE)
-@pytest.mark.parametrize("method", ("strip_rules_only", "simple_backoff_stop", *METHODS[-2:]))
+@pytest.mark.parametrize("method", ("qp_supervisor_direct", "simple_backoff_stop", *METHODS[-2:]))
 @pytest.mark.slow
 def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     fault = dict(generate_scenarios(1))[scenario]
@@ -267,7 +267,7 @@ def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     assert 0 <= timing["time_to_escalation_s"] <= timing["time_to_safe_stop_s"] < DURATION_S
     if scenario == "catastrophic_slip":
         assert result.slip_occurred and not result.extra["terminal_hold"]
-        assert result.extra["retries"] == (2 if method == "strip_rules_only" else 1)
+        assert result.extra["retries"] == (2 if method == "qp_supervisor_direct" else 1)
     else:
         assert "occluded" in result.extra["regimes"]
         assert .7 - 1e-9 <= timing["time_to_escalation_s"] <= .71 + 1e-9

@@ -20,7 +20,10 @@ FROZEN_TAGS = {
 V4_FROZEN_SHA = "e3474931d0da2f822c3ecf102bdd472ab7e43b91"
 # Comparators that kept the original direct regrasp (staged_regrasp=False or the
 # reactive 1.4 mm bite with no clearance) in the v4 held-out run.
-DIRECT_REGRASP = {"strip_rules_only", "reactive_admittance", "simple_backoff_stop"}
+DIRECT_REGRASP = {"qp_supervisor_direct", "reactive_admittance", "simple_backoff_stop"}
+# Method keys renamed since a report was frozen. Map them on load, so the
+# published JSON never has to change.
+RENAMED_METHODS = {"strip_rules_only": "qp_supervisor_direct"}
 SENSORLESS = "sensorless_cbf_recovery"
 ORACLE = "dv5_wrist_ft_cbf"
 LEGACY_ORACLE = "oracle_dv5_cbf_recovery"
@@ -28,7 +31,7 @@ METHODS = {
     "unconstrained_bc": "Unconstrained BC",
     "raw_bc_cbf": "Raw BC + CBF",
     "bc_cbf_recovery": "BC + CBF recovery",
-    "strip_rules_only": "Rules only + CBF",
+    "qp_supervisor_direct": "QP supervisor, direct",
     "reactive_admittance": "Reactive admittance",
     "simple_backoff_stop": "Backoff + stop",
     "cbf_no_recovery": "CBF without recovery",
@@ -67,7 +70,8 @@ def _panel(p, x, y, number, icon, title, caption, bottom):
 
 
 def _summary(report):
-    return {mesh: {row["method"]: row["metrics"] for row in report[mesh]["summary"]}
+    return {mesh: {RENAMED_METHODS.get(row["method"], row["method"]): row["metrics"]
+                   for row in report[mesh]["summary"]}
             for mesh, _, _ in MESHES}
 
 
@@ -184,7 +188,7 @@ def _rase(p, summary, confidence):
                       (x+583, "TPR / Stop required"), (x+829, "FPR / No stop required")):
         p.text(pos, 782, name, 18, bold=True, anchor="rm" if pos > x+300 else "lm")
     supervised = [(method, name) for method, name, _ in _method_rows(summary)
-                  if method in ("strip_rules_only", "bc_cbf_recovery", "simple_backoff_stop",
+                  if method in ("qp_supervisor_direct", "bc_cbf_recovery", "simple_backoff_stop",
                                 SENSORLESS, ORACLE, LEGACY_ORACLE)]
     spacing = 141 // len(supervised)
     for i, (method, name) in enumerate(supervised):
@@ -241,12 +245,19 @@ def _error_table(p, rows, title, top, spacing):
             p.mono(right, y, f"[{lo:.2f}, {hi:.2f}]", 17, MUTED, anchor="rm")
 
 
+def _error_caption(report, paired, confidence):
+    """A low RGB-only error is not good control. State its task outcome beside it."""
+    if not paired:
+        return f"Mean episode RMSE (N) with {confidence} bootstrap intervals."
+    rgb = report["hires"]["perception_ablations"]["channels"]["rgb_only"]
+    done, peak = rgb["completion_pct"], rgb["peak_traction_N"]["estimate"]
+    return (f"RMSE (N). RGB only, hi-res: {done['k']}/{done['n']} completions,"
+            f" {peak:.3f} N peak traction.")
+
+
 def _errors(p, report, summary, confidence):
     rows, paired = _perception(report, summary)
-    caption = f"Mean episode RMSE (N) with {confidence} bootstrap intervals."
-    if paired and any("RGB only" in rows[mesh] for mesh in rows):
-        caption = ("RMSE (N). RGB only: fixed 155 N/m prior, no RLS updates;"
-                   " 0 N on vision dropout.")
+    caption = _error_caption(report, paired, confidence)
     _panel(p, RIGHT, 650, 4, "layers", "Force estimation error", caption, 1088)
     if paired and "nominal_force_rmse_N" in summary["fast"][SENSORLESS]:
         full = {mesh: {

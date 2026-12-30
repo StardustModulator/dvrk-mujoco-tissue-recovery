@@ -551,7 +551,7 @@ def test_factory_separates_raw_qp_and_task_controls():
     np.testing.assert_array_equal(cmd.ee_vel_cmd, action[:3])
     assert cmd.jaw_pos_cmd == action[3]
     assert raw(obs, estimate(force=3.5), action).force_barrier_active
-    for method in ("strip_rules_only", "bc_cbf_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
+    for method in ("qp_supervisor_direct", "bc_cbf_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
         full = controller_factory(method)
         assert isinstance(full, StripController) and isinstance(full.supervisor, SafetySupervisor)
         assert full.qp.nogo_reserve_m == raw.qp.nogo_reserve_m

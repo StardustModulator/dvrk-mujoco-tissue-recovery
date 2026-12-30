@@ -15,7 +15,7 @@ from ..contracts import (
 from .policy import ActionChunkedBC, policy_state
 
 BC_METHODS = ("unconstrained_bc", "raw_bc_cbf", "bc_cbf_recovery")
-METHODS = (*BC_METHODS, "strip_rules_only", "reactive_admittance", "simple_backoff_stop",
+METHODS = (*BC_METHODS, "qp_supervisor_direct", "reactive_admittance", "simple_backoff_stop",
            "cbf_no_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
 SENSORLESS_MODES = ("motor_only", "rgb_only", "fused_sensorless")
 # Out-of-margin registration is a stress test, scored for completion and
