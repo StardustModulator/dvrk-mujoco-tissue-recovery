@@ -18,6 +18,7 @@ import numpy as np
 import scipy
 
 from ..contracts import EpisodeMetrics
+from ..control.recovery import MAX_RETRIES
 from ..sim.scene import build
 from .gate0 import physics_summary
 from .harness import (
@@ -70,8 +71,11 @@ def _matches(e, scenario, fault, arm, *, require_channel=False):
     observed = e.extra.get("perception_mode")
     return ((e.scenario, e.seed, e.method, e.extra["requires_stop"]) ==
             (scenario, fault.seed, method, fault.requires_stop)
-            # These sweeps run the v4 barrier only, never a registered or true pose.
+            # These sweeps run the v4 barrier only, never a registered or true pose,
+            # and the fixed regrasp with the shared budget.
             and e.extra.get("registration_mode", "v4_fixed") == "v4_fixed"
+            and not e.extra.get("recovery_selector", False)
+            and e.extra.get("retry_budget", MAX_RETRIES) == MAX_RETRIES
             and (observed == channel or (observed is None and not require_channel
                                          and arm in METHODS)))
 

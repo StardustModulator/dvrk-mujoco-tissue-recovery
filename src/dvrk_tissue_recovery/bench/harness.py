@@ -12,7 +12,7 @@ from ..contracts import (
     CBFCommand, CRTKObservation, EpisodeMetrics, EstimatorOutput, FaultSpec, RecoveryAction,
     SafetyTier,
 )
-from ..control.recovery import REGRASP_MODES, RegraspMode
+from ..control.recovery import MAX_RETRIES, REGRASP_MODES, RegraspMode
 from ..control.registration import REGISTRATION_MODES, RegistrationMode
 from .policy import ActionChunkedBC, policy_state
 
@@ -286,6 +286,7 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
     force_ticks = nogo_ticks = 0
     uncertainty = 0.
     regimes = set()
+    strategies = []
     qp_times = []
     slipped = nogo = escalated = requires_stop = False
     steps = 0
@@ -392,6 +393,8 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
             interventions += int(cmd.cbf_active)
             force_ticks += int(cmd.force_barrier_active)
             nogo_ticks += int(cmd.nogo_barrier_active)
+            if cmd.retry_count > retries and cmd.recovery_strategy:
+                strategies.append(cmd.recovery_strategy)
             retries = max(cmd.retry_count, retries)
 
         if np.shape(velocity) != (3,) or not np.isfinite([*velocity, jaw]).all():
@@ -438,6 +441,8 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
             extra["time_to_escalation_s"] = extra["rase_latch_s"] - onset
             if "safe_freeze_s" in extra:
                 extra["time_to_safe_stop_s"] = extra["safe_freeze_s"] - onset
+    if strategies:
+        extra["recovery_strategies"] = ",".join(strategies)
     if nominal_samples:
         extra["nominal_force_rmse_N"] = float(np.sqrt(nominal_squared / nominal_samples))
     return EpisodeMetrics(
@@ -463,10 +468,14 @@ def run_case(method: str, scenario: str, fault: FaultSpec, policy: ActionChunked
              controller_factory: Callable[..., Controller | None], *, sensorless_mode="fused_sensorless",
              regrasp_mode: RegraspMode | None = None,
              registration_mode: RegistrationMode = "v4_fixed",
+             recovery_selector: bool = False, retry_budget: int | None = None,
              max_steps: int = 1000, yield_threshold: float = .001) -> EpisodeMetrics:
     """Pair a fresh estimator with its instrument configuration for one rollout.
 
     Without a regrasp_mode the controller factory picks each method's v4 mode.
+    `recovery_selector` replaces the fixed staged regrasp with the closed-loop
+    choice. `retry_budget` applies to either, so give both arms of a comparison
+    the same one. The default is the shared MAX_RETRIES.
     """
     if sensorless_mode not in SENSORLESS_MODES:
         raise ValueError("Only the DV5 method may enable the jaw transducer")
@@ -480,11 +489,20 @@ def run_case(method: str, scenario: str, fault: FaultSpec, policy: ActionChunked
         if method not in REGISTRATION_METHODS:
             raise ValueError(f"{method!r} has no vessel barrier to register")
         registration["registration_mode"] = registration_mode
+    recovery = {}
+    if recovery_selector or retry_budget is not None:
+        if regrasp_mode is None:
+            raise ValueError("Selector and budget comparisons need an explicit regrasp_mode")
+        if recovery_selector and regrasp_mode != "staged":
+            raise ValueError("The recovery selector chooses among staged regrasps")
+        recovery = dict(recovery_selector=recovery_selector,
+                        retry_budget=MAX_RETRIES if retry_budget is None else retry_budget)
     oracle = method == "dv5_wrist_ft_cbf"
     mode = "oracle_dv5" if oracle else sensorless_mode
     estimator = estimator_factory(mode, seed=fault.seed)
     if regrasp_mode is not None:
-        controller = controller_factory(method, regrasp_mode=regrasp_mode, **registration)
+        controller = controller_factory(method, regrasp_mode=regrasp_mode, **registration,
+                                        **recovery)
     else:
         controller = (controller_factory(method, **registration)
                       if method != "unconstrained_bc" else None)
@@ -496,6 +514,8 @@ def run_case(method: str, scenario: str, fault: FaultSpec, policy: ActionChunked
         result.extra["registration_mode"] = registration_mode
         if regrasp_mode is not None:
             result.extra["regrasp_mode"] = regrasp_mode
+            result.extra["recovery_selector"] = recovery_selector
+            result.extra["retry_budget"] = recovery.get("retry_budget", MAX_RETRIES)
         return result
     finally:
         close = getattr(env, "close", None)
@@ -521,18 +541,25 @@ def run_benchmark(env_factory: Callable[..., Environment],
             for scenario, fault in scenarios for method in METHODS]
 
 
-def arm_label(method: str, regrasp_mode: RegraspMode, registration_mode: str = "v4_fixed") -> str:
+def arm_label(method: str, regrasp_mode: RegraspMode, registration_mode: str = "v4_fixed", *,
+              recovery_selector: bool = False, retry_budget: int = MAX_RETRIES) -> str:
     """Name whatever departs from the default, so arms never share a key."""
     parts = [method, regrasp_mode]
     if registration_mode != "v4_fixed":
         parts.append(registration_mode)
+    if recovery_selector:
+        parts.append("selector")
+    if retry_budget != MAX_RETRIES:
+        parts.append(f"budget_{retry_budget}")
     return "/".join(parts)
 
 
 def label_arms(episodes: Iterable[EpisodeMetrics]) -> list[EpisodeMetrics]:
     """Give each factorial arm its own method key, as `bench.stats` groups by method."""
     return [replace(e, method=arm_label(
-        e.method, e.extra["regrasp_mode"], e.extra.get("registration_mode", "v4_fixed"))) for e in episodes]
+        e.method, e.extra["regrasp_mode"], e.extra.get("registration_mode", "v4_fixed"),
+        recovery_selector=e.extra.get("recovery_selector", False),
+        retry_budget=e.extra.get("retry_budget", MAX_RETRIES))) for e in episodes]
 
 
 def run_factorial(env_factory: Callable[..., Environment],
@@ -543,6 +570,7 @@ def run_factorial(env_factory: Callable[..., Environment],
                   regrasp_modes: Iterable[RegraspMode] = REGRASP_MODES,
                   sensorless_mode: str = "fused_sensorless",
                   registration_mode: RegistrationMode = "v4_fixed",
+                  recovery_selector: bool = False, retry_budget: int | None = None,
                   max_steps: int = 1000, yield_threshold: float = .001) -> list[EpisodeMetrics]:
     """Cross every scenario with methods x regrasp_modes on identical fault specs.
 
@@ -557,7 +585,10 @@ def run_factorial(env_factory: Callable[..., Environment],
         raise ValueError(f"Expected registration_mode in {REGISTRATION_MODES}")
     if registration_mode != "v4_fixed" and not {m for m, _ in arms} <= set(REGISTRATION_METHODS):
         raise ValueError(f"Only {REGISTRATION_METHODS} have a vessel barrier to register")
+    if recovery_selector and {mode for _, mode in arms} != {"staged"}:
+        raise ValueError("The recovery selector chooses among staged regrasps")
     return [run_case(method, scenario, fault, policy, env_factory, estimator_factory,
                      controller_factory, sensorless_mode=sensorless_mode, regrasp_mode=mode,
-                     registration_mode=registration_mode, max_steps=max_steps, yield_threshold=yield_threshold)
+                     registration_mode=registration_mode, recovery_selector=recovery_selector,
+                     retry_budget=retry_budget, max_steps=max_steps, yield_threshold=yield_threshold)
             for scenario, fault in scenarios for method, mode in arms]

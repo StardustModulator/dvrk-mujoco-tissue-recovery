@@ -9,7 +9,7 @@ from numpy.typing import ArrayLike
 
 from ..contracts import CRTKObservation, EstimatorOutput, RecoveryAction
 from .cbf_qp import QPResult, RobustISSfCBFQP
-from .recovery import RecoveryMachinery, RegraspMode, RegraspProfile, _ramp
+from .recovery import MAX_RETRIES, RecoveryMachinery, RegraspMode, RegraspProfile, _ramp
 
 
 class SafetySupervisor(RecoveryMachinery):
@@ -49,10 +49,12 @@ class SafetySupervisor(RecoveryMachinery):
 
     @classmethod
     def for_mode(cls, qp: RobustISSfCBFQP, regrasp_mode: RegraspMode, *,
+                 recovery_selector: bool = False, retry_budget: int = MAX_RETRIES,
                  saturation_timeout_s: float = .20) -> SafetySupervisor:
         """Shared budget, regrasp and timers. Only QP deadlock detection is local."""
         supervisor = cls(qp, saturation_timeout_s=saturation_timeout_s)
-        return supervisor.share(regrasp_mode)
+        return supervisor.share(regrasp_mode, recovery_selector=recovery_selector,
+                                retry_budget=retry_budget)
 
     def operator_reset(self) -> None:
         super().operator_reset()
@@ -157,10 +159,11 @@ class SafetySupervisor(RecoveryMachinery):
             return self._with_probe(self.stop(obs, est, k, v_mount), nominal)
         if action is RecoveryAction.TRACK_POLICY:
             self.last_jaw = nominal.jaw_pos_cmd
-            return replace(nominal, retry_count=self.retry_count)
+            return replace(nominal, retry_count=self.retry_count, recovery_strategy=self.strategy)
         velocity, jaw = self._recover(obs, est, u_nom)
         cmd = self.qp.solve(obs, est, velocity, jaw, K_eff=k, v_mount=v_mount)
         self.last_jaw = cmd.jaw_pos_cmd
         return self._with_probe(replace(cmd, safety_tier=self.safety_tier,
                                         recovery_action=self.recovery_action,
-                                        retry_count=self.retry_count), nominal)
+                                        retry_count=self.retry_count,
+                                        recovery_strategy=self.strategy), nominal)

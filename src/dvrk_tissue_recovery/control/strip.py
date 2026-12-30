@@ -8,7 +8,7 @@ import numpy as np
 
 from ..contracts import CBFCommand, RecoveryAction, RegimeEstimate, SafetyTier
 from .cbf_qp import RobustISSfCBFQP
-from .recovery import HOLD_M, MountTracker, RecoveryMachinery, RegraspMode
+from .recovery import HOLD_M, MAX_RETRIES, MountTracker, RecoveryMachinery, RegraspMode
 from .registration import (
     NOMINAL_RESERVE_M, RegistrationMode, VesselRegistration, vessel_fixture,
 )
@@ -96,10 +96,12 @@ class SimpleBackoffStop(ReactiveAdmittance):
     reverse the hold.
     """
 
-    def __init__(self, regrasp_mode: RegraspMode = "direct"):
+    def __init__(self, regrasp_mode: RegraspMode = "direct", *, recovery_selector: bool = False,
+                 retry_budget: int = MAX_RETRIES):
         super().__init__()
         self.mount = MountTracker()
-        self.supervisor = RecoveryMachinery.for_mode(_strip_qp(), regrasp_mode)
+        self.supervisor = RecoveryMachinery.for_mode(
+            _strip_qp(), regrasp_mode, recovery_selector=recovery_selector, retry_budget=retry_budget)
 
     def operator_reset(self):
         self.supervisor.operator_reset()
@@ -114,6 +116,10 @@ class SimpleBackoffStop(ReactiveAdmittance):
                     if est.regime is RegimeEstimate.SLIP else est)
         command = super().__call__(obs, tracking, action)
         velocity, jaw = command.ee_vel_cmd, command.jaw_pos_cmd
+        if shared.site_offset_m:
+            # The parent aligns with the middle of the edge.
+            velocity[1] = np.clip(-24. * (obs.ee_pose[1, 3] - shared.site_offset_m),
+                                  -self.V_MAX, self.V_MAX)
         phase = command.recovery_action
         held = shared.hold(obs, est)
         if held is not None:
@@ -136,7 +142,8 @@ class SimpleBackoffStop(ReactiveAdmittance):
             phase = decision
         shared.last_jaw = jaw
         return replace(command, ee_vel_cmd=velocity, jaw_pos_cmd=jaw, recovery_action=phase,
-                       safety_tier=shared.safety_tier, retry_count=shared.retry_count)
+                       safety_tier=shared.safety_tier, retry_count=shared.retry_count,
+                       recovery_strategy=shared.strategy)
 
 
 class StripController:
@@ -150,13 +157,16 @@ class StripController:
     piece of evidence.
 
     `registration_mode` sets the pose and the reserve of the vessel barrier.
+    `recovery_selector` lets the outcome of each bite choose the next one, in
+    place of the same staged regrasp every time.
     """
 
     HOLD_M = HOLD_M
 
     def __init__(self, recovery: bool, *, regrasp_mode: RegraspMode | None = None,
                  staged_regrasp: bool | None = None,
-                 registration_mode: RegistrationMode = "v4_fixed"):
+                 registration_mode: RegistrationMode = "v4_fixed",
+                 recovery_selector: bool = False, retry_budget: int = MAX_RETRIES):
         if staged_regrasp is not None:
             # v4 spelling of the same choice.
             if regrasp_mode is not None:
@@ -165,8 +175,11 @@ class StripController:
         self.qp = _strip_qp()
         self.registration = VesselRegistration(self.qp, registration_mode)
         self.mount = MountTracker()
-        self.supervisor = (SafetySupervisor.for_mode(self.qp, regrasp_mode or "staged")
-                           if recovery else None)
+        if recovery_selector and not recovery:
+            raise ValueError("The recovery selector needs a recovery supervisor")
+        self.supervisor = (SafetySupervisor.for_mode(
+            self.qp, regrasp_mode or "staged", recovery_selector=recovery_selector,
+            retry_budget=retry_budget) if recovery else None)
         self.operator_reset()
 
     def operator_reset(self):
@@ -186,7 +199,7 @@ class StripController:
         u = np.array(action[:3], dtype=float)
         # Recenter after clearing the vessel and on the return approach.
         u[0] = -16. * obs.ee_pose[0, 3]
-        u[1] = -22. * offset
+        u[1] = -22. * (offset if self.supervisor is None else offset - self.supervisor.site_offset_m)
         jaw = action[3]
         held = None if self.supervisor is None else self.supervisor.hold(obs, est)
         if held is not None:

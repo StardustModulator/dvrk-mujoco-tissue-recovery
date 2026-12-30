@@ -132,6 +132,8 @@ class CBFCommand:
     strain_barrier_active: bool = False
     nogo_barrier_active: bool = False
     velocity_box_active: bool = False
+    # Telemetry of the closed-loop selector: the regrasp in use, or empty.
+    recovery_strategy: str = ""
 
 
 @dataclass(frozen=True)

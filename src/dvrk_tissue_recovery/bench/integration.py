@@ -9,6 +9,7 @@ from functools import partial
 import numpy as np
 
 from ..contracts import FaultSpec, RecoveryAction, RegimeEstimate
+from ..control.recovery import MAX_RETRIES
 from .calibration import load_calibration
 from .demo import Telemetry, render_split_screen_video, tissue_perimeter
 from .harness import (
@@ -101,7 +102,8 @@ V4_REGRASP_MODES = {
 }
 
 
-def controller_factory(method, *, regrasp_mode=None, registration_mode="v4_fixed"):
+def controller_factory(method, *, regrasp_mode=None, registration_mode="v4_fixed",
+                       recovery_selector=False, retry_budget=MAX_RETRIES):
     """Build one controller. All five factorial methods accept either regrasp mode.
 
     They share the budget, timers and stop at any mode, including the v4 default,
@@ -114,9 +116,13 @@ def controller_factory(method, *, regrasp_mode=None, registration_mode="v4_fixed
     if method in V4_REGRASP_MODES:
         mode = V4_REGRASP_MODES[method] if regrasp_mode is None else regrasp_mode
         if method == "simple_backoff_stop":
-            return SimpleBackoffStop(mode)
+            return SimpleBackoffStop(mode, recovery_selector=recovery_selector,
+                                     retry_budget=retry_budget)
         return StripController(recovery=True, regrasp_mode=mode,
-                               registration_mode=registration_mode)
+                               registration_mode=registration_mode,
+                               recovery_selector=recovery_selector, retry_budget=retry_budget)
+    if recovery_selector or retry_budget != MAX_RETRIES:
+        raise ValueError(f"{method!r} does not use the shared recovery machinery")
     if regrasp_mode is not None:
         raise ValueError(f"{method!r} does not take a regrasp mode")
     if method == "unconstrained_bc":
@@ -145,7 +151,8 @@ def run_integrated_factorial(n_seeds=1, seed=0, *, policy=None, methods=FACTORIA
                              regrasp_modes=REGRASP_MODES, scenarios=None, duration_s=DURATION_S,
                              tissue_mode="fast", sensorless_mode="fused_sensorless",
                              plant_model="mismatched", observer_mode="calibrated", friction=None,
-                             registration_mode="v4_fixed"):
+                             registration_mode="v4_fixed", recovery_selector=False,
+                             retry_budget=None):
     """Cross each seed and scenario with methods x regrasp_modes on the simulated plant.
 
     The defaults are the primary v5 condition. See PLANT_CONDITIONS for the
@@ -163,7 +170,8 @@ def run_integrated_factorial(n_seeds=1, seed=0, *, policy=None, methods=FACTORIA
              if scenarios is None or case[0] in scenarios]
     rows = run_factorial(factory, estimators, controller_factory, policy, cases,
                          methods=methods, regrasp_modes=regrasp_modes,
-                         sensorless_mode=sensorless_mode, registration_mode=registration_mode)
+                         sensorless_mode=sensorless_mode, registration_mode=registration_mode,
+                         recovery_selector=recovery_selector, retry_budget=retry_budget)
     for row in rows:
         row.extra.update(plant_model=plant_model, observer_mode=observer_mode)
     return rows
