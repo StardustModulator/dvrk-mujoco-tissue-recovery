@@ -85,8 +85,11 @@ def test_paired_wet_slip(policy, tmp_path):
     assert all(not r.extra["requires_stop"] for r in results)
     assert not filtered.completed and filtered.extra["interventions"] > 0
     assert not filtered.recovered and filtered.extra["retries"] == 0
+    # With one regrasp the direct mode loses this bite too, and stops solving.
+    assert rules.rase_escalated and rules.extra["retries"] == 1
+    assert rules.extra["safe_freeze_s"] > rules.extra["rase_latch_s"]
     for r in (raw, rules, filtered, learned, full, oracle):
-        assert r.extra["qp_solves"] >= r.steps and r.median_qp_ms > 0
+        assert r.extra["qp_solves"] >= (r.steps if r is not rules else 1) and r.median_qp_ms > 0
         assert not r.nogo_violated and not r.plastic_yield_violated
     for r in (learned, full, oracle):
         assert r.completed and r.recovered and not r.rase_escalated
@@ -267,7 +270,7 @@ def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     assert 0 <= timing["time_to_escalation_s"] <= timing["time_to_safe_stop_s"] < DURATION_S
     if scenario == "catastrophic_slip":
         assert result.slip_occurred and not result.extra["terminal_hold"]
-        assert result.extra["retries"] == (2 if method == "qp_supervisor_direct" else 1)
+        assert result.extra["retries"] == 1  # one regrasp for every method
     else:
         assert "occluded" in result.extra["regimes"]
         assert .7 - 1e-9 <= timing["time_to_escalation_s"] <= .71 + 1e-9

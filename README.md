@@ -25,7 +25,7 @@ The summary figure now labels this run `FROZEN TEST SPLIT (v4.0-frozen, e347493)
 
 - **Policy audit.** `bc_cbf_recovery` runs the BC network under the same supervisor as `sensorless_cbf_recovery`. Only it, `unconstrained_bc` and `raw_bc_cbf` use learned actions.
 - **Physical slip.** Wet contact drops friction to 0.090–0.105 and catastrophic slips to 0.005–0.020. A slip is over 1 mm of material travel against the pads during a commanded pinch. Recovery opens, recenters, takes a deeper bite and regulates displacement from that bite. A failed retry latches a protective stop.
-- **Regrasp is not the same for every method.** The staged recoil-clearance regrasp (5.5 mm clearance, then a 2 mm deeper bite) is used by `sensorless_cbf_recovery`, `bc_cbf_recovery` and `dv5_wrist_ft_cbf` (`staged_regrasp=True`). `qp_supervisor_direct` runs with `staged_regrasp=False`, the old direct regrasp (1.4 mm bite, no clearance). `simple_backoff_stop` and `reactive_admittance` keep the old reactive regrasp (1.4 mm depth, no clearance).
+- **Regrasp is not the same for every method.** The staged recoil-clearance regrasp (5.5 mm clearance, then a 2 mm deeper bite) is used by `sensorless_cbf_recovery`, `bc_cbf_recovery` and `dv5_wrist_ft_cbf` (`staged_regrasp=True`). `qp_supervisor_direct` runs with `staged_regrasp=False`, the old direct regrasp (1.4 mm bite, no clearance). `simple_backoff_stop` and `reactive_admittance` keep the old reactive regrasp (1.4 mm depth, no clearance). The [v5 code](#comparator-regrasp) removes this difference.
 - **The slip ranges changed.** See [the v3 to v4 fault ranges](#fault-ranges-changed-between-v3-and-v4). v3 and v4 slip results are not comparable.
 - **Fair stop comparison.** `simple_backoff_stop` adds the shared 0.70 s blackout timer and latched unload and release to `reactive_admittance`, and stops if its single regrasp fails.
 - **Blackouts.** Transient occlusions last 0.30–0.70 s and prolonged blackouts 0.70–1.35 s, drawn uniformly.
@@ -79,7 +79,7 @@ Every false positive from `qp_supervisor_direct` (15 fast, 4 hires) and `simple_
 
 ### Comparator regrasp
 
-`qp_supervisor_direct` and `simple_backoff_stop` did not use the staged regrasp. In [`bench/integration.py`](src/dvrk_tissue_recovery/bench/integration.py), `qp_supervisor_direct` is built with `staged_regrasp=False`, while `sensorless_cbf_recovery`, `bc_cbf_recovery` and `dv5_wrist_ft_cbf` use the default `staged_regrasp=True`. `simple_backoff_stop` and `reactive_admittance` use the old reactive regrasp: a 1.4 mm bite and no clearance.
+In v4, `qp_supervisor_direct` and `simple_backoff_stop` did not use the staged regrasp. In `bench/integration.py` at `v4.0-frozen`, `qp_supervisor_direct` is built with `staged_regrasp=False`, while `sensorless_cbf_recovery`, `bc_cbf_recovery` and `dv5_wrist_ft_cbf` use the default `staged_regrasp=True`. `simple_backoff_stop` and `reactive_admittance` use the old reactive regrasp: a 1.4 mm bite and no clearance.
 
 The staged maneuver lets the flap recoil while the jaws stay clear by 5.5 mm, then takes a 2 mm deeper bite. The old direct regrasp returns to a 1.4 mm bite with no clearance.
 
@@ -88,6 +88,8 @@ On `wet_slip`, friction is μ ∈ [0.090, 0.105]. Pooled wet-slip recovery is 30
 The pooled completion difference is +12.50 points vs `simple_backoff_stop` (124/240, Holm-adjusted p = 6.1e-8) and +11.67 points vs `qp_supervisor_direct` (126/240, Holm-adjusted p = 3.7e-8). `bc_cbf_recovery`, which uses the same staged regrasp, ties `sensorless_cbf_recovery` (153/240 vs 154/240, p = 1.0).
 
 This held-out comparison is therefore **staged recoil-clearance regrasp vs direct regrasp under low-friction slips (μ ∈ [0.090, 0.105])**. It does not show that sensorless estimation or the CBF alone produced the +12.50 point difference. FIG. 01 marks the direct-regrasp methods with *.
+
+Since v4, [`control/recovery.py`](src/dvrk_tissue_recovery/control/recovery.py) holds one regrasp, one retry, one blackout timer and one latched stop for all five supervised methods, and each runs with `regrasp_mode="staged"` or `"direct"`. The current code therefore does not reproduce the v4 slip results of `qp_supervisor_direct` and `simple_backoff_stop`. Use the tag for that. With a matched mode, `qp_supervisor_direct` and `sensorless_cbf_recovery` are the same controller.
 
 ### Physical slip recovery
 

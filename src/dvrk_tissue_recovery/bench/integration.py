@@ -10,7 +10,10 @@ import numpy as np
 
 from ..contracts import FaultSpec, RecoveryAction, RegimeEstimate
 from .demo import Telemetry, render_split_screen_video, tissue_perimeter
-from .harness import SEEDS_PER_MESH, Sample, generate_scenarios, mesh_seeds, run_benchmark, run_episode
+from .harness import (
+    FACTORIAL_METHODS, REGRASP_MODES, SEEDS_PER_MESH, Sample, generate_scenarios, mesh_seeds,
+    run_benchmark, run_episode, run_factorial,
+)
 from .policy import ActionChunkedBC, scripted_demos
 
 
@@ -72,23 +75,36 @@ def estimator_factory(mode="fused_sensorless", *, seed=0):
     return StripEstimator(mode=mode, seed=seed).update
 
 
-def controller_factory(method):
+# What each factorial method used in v4. The backoff had its own direct regrasp.
+V4_REGRASP_MODES = {
+    "sensorless_cbf_recovery": "staged", "bc_cbf_recovery": "staged", "dv5_wrist_ft_cbf": "staged",
+    "qp_supervisor_direct": "direct", "simple_backoff_stop": "direct",
+}
+
+
+def controller_factory(method, *, regrasp_mode=None):
+    """Build one controller. All five factorial methods accept either regrasp mode.
+
+    They share the budget, timers and stop at any mode, including the v4 default,
+    so qp_supervisor_direct and simple_backoff_stop no longer reproduce v4 exactly.
+    """
     from ..control.strip import RawBCFilter, ReactiveAdmittance, SimpleBackoffStop, StripController
 
+    if method in V4_REGRASP_MODES:
+        mode = V4_REGRASP_MODES[method] if regrasp_mode is None else regrasp_mode
+        if method == "simple_backoff_stop":
+            return SimpleBackoffStop(mode)
+        return StripController(recovery=True, regrasp_mode=mode)
+    if regrasp_mode is not None:
+        raise ValueError(f"{method!r} does not take a regrasp mode")
     if method == "unconstrained_bc":
         return None
     if method == "raw_bc_cbf":
         return RawBCFilter()
     if method == "reactive_admittance":
         return ReactiveAdmittance()
-    if method == "simple_backoff_stop":
-        return SimpleBackoffStop()
     if method == "cbf_no_recovery":
         return StripController(recovery=False)
-    if method == "qp_supervisor_direct":
-        return StripController(recovery=True, staged_regrasp=False)
-    if method in ("bc_cbf_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
-        return StripController(recovery=True)
     raise ValueError(f"Unknown controller method {method!r}")
 
 
@@ -100,6 +116,23 @@ def run_integrated(n_seeds=100, seed=0, *, policy=None, duration_s=DURATION_S, t
     factory = partial(TissueEnvironment, duration_s=duration_s, tissue_mode=tissue_mode)
     cases = generate_scenarios(n_seeds, seed, tissue_mode=tissue_mode)
     return run_benchmark(factory, estimator_factory, controller_factory, policy, scenarios=cases,
+                         sensorless_mode=sensorless_mode)
+
+
+def run_integrated_factorial(n_seeds=1, seed=0, *, policy=None, methods=FACTORIAL_METHODS,
+                             regrasp_modes=REGRASP_MODES, scenarios=None, duration_s=DURATION_S,
+                             tissue_mode="fast", sensorless_mode="fused_sensorless"):
+    """Cross each seed and scenario with methods x regrasp_modes on the real plant.
+
+    `scenarios` optionally keeps only the named strata.
+    """
+    if policy is None:
+        policy = ActionChunkedBC().fit(scripted_demos())
+    factory = partial(TissueEnvironment, duration_s=duration_s, tissue_mode=tissue_mode)
+    cases = [case for case in generate_scenarios(n_seeds, seed, tissue_mode=tissue_mode)
+             if scenarios is None or case[0] in scenarios]
+    return run_factorial(factory, estimator_factory, controller_factory, policy, cases,
+                         methods=methods, regrasp_modes=regrasp_modes,
                          sensorless_mode=sensorless_mode)
 
 

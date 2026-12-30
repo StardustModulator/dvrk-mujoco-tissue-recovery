@@ -4,11 +4,12 @@ from .cbf_qp import (
     CapsuleFixture, CylinderFixture, PlaneFixture, QPResult, ReleasePhase, RobustISSfCBFQP,
     SphereFixture,
 )
+from .recovery import REGRASP_MODES, RecoveryMachinery, RegraspMode
 from .safety_fsm import SafetySupervisor
 from .strip import StripController
 
 __all__ = [
     "CapsuleFixture", "CylinderFixture", "PlaneFixture", "QPResult", "ReleasePhase",
-    "RobustISSfCBFQP", "SafetySupervisor",
+    "REGRASP_MODES", "RecoveryMachinery", "RegraspMode", "RobustISSfCBFQP", "SafetySupervisor",
     "SphereFixture", "StripController",
 ]

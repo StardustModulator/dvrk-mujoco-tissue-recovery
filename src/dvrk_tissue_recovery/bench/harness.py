@@ -12,11 +12,20 @@ from ..contracts import (
     CBFCommand, CRTKObservation, EpisodeMetrics, EstimatorOutput, FaultSpec, RecoveryAction,
     SafetyTier,
 )
+from ..control.recovery import REGRASP_MODES, RegraspMode
 from .policy import ActionChunkedBC, policy_state
 
 BC_METHODS = ("unconstrained_bc", "raw_bc_cbf", "bc_cbf_recovery")
 METHODS = (*BC_METHODS, "qp_supervisor_direct", "reactive_admittance", "simple_backoff_stop",
            "cbf_no_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
+# The v5 factorial crosses these five with every regrasp mode. All share one
+# retry budget, blackout timer and latched stop (control/recovery.py).
+# With a matched mode qp_supervisor_direct and sensorless_cbf_recovery are the
+# same controller, so the ten arms hold eight distinct ones. The duplicates
+# check determinism and are never independent evidence.
+FACTORIAL_METHODS = ("sensorless_cbf_recovery", "simple_backoff_stop", "qp_supervisor_direct",
+                     "dv5_wrist_ft_cbf", "bc_cbf_recovery")
+FACTORIAL_ARMS = tuple((method, mode) for method in FACTORIAL_METHODS for mode in REGRASP_MODES)
 SENSORLESS_MODES = ("motor_only", "rgb_only", "fused_sensorless")
 # Out-of-margin registration is a stress test, scored for completion and
 # vessel intrusion like any other trial without a required stop.
@@ -136,6 +145,10 @@ def chunk_residual(previous: np.ndarray, current: np.ndarray) -> float:
     return float(np.mean(delta**2))
 
 
+# Outside every benchmark split, including the v5 blocks from 4000 upwards.
+REWIND_CALIBRATION_SEEDS = range(100, 103)
+
+
 def calibrate_rewind(policy: ActionChunkedBC) -> float:
     """Calibrate the frozen BC on successful, held-out nominal MuJoCo episodes.
 
@@ -147,7 +160,7 @@ def calibrate_rewind(policy: ActionChunkedBC) -> float:
     env = DVRKTissueEnv()
     scores = []
     try:
-        for seed in range(8000, 8003):
+        for seed in REWIND_CALIBRATION_SEEDS:
             obs = env.reset(seed=seed)
             chunks = []
             for _ in range(110):
@@ -424,20 +437,31 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
 
 def run_case(method: str, scenario: str, fault: FaultSpec, policy: ActionChunkedBC,
              env_factory: Callable[..., Environment], estimator_factory: Callable[..., Estimator],
-             controller_factory: Callable[[str], Controller | None], *, sensorless_mode="fused_sensorless",
+             controller_factory: Callable[..., Controller | None], *, sensorless_mode="fused_sensorless",
+             regrasp_mode: RegraspMode | None = None,
              max_steps: int = 1000, yield_threshold: float = .001) -> EpisodeMetrics:
-    """Pair a fresh estimator with its instrument configuration for one rollout."""
+    """Pair a fresh estimator with its instrument configuration for one rollout.
+
+    Without a regrasp_mode the controller factory picks each method's v4 mode.
+    """
     if sensorless_mode not in SENSORLESS_MODES:
         raise ValueError("Only the DV5 method may enable the jaw transducer")
+    if regrasp_mode is not None and (method, regrasp_mode) not in FACTORIAL_ARMS:
+        raise ValueError(f"No factorial arm for {method!r} with regrasp_mode={regrasp_mode!r}")
     oracle = method == "dv5_wrist_ft_cbf"
     mode = "oracle_dv5" if oracle else sensorless_mode
     estimator = estimator_factory(mode, seed=fault.seed)
-    controller = controller_factory(method) if method != "unconstrained_bc" else None
+    if regrasp_mode is not None:
+        controller = controller_factory(method, regrasp_mode=regrasp_mode)
+    else:
+        controller = controller_factory(method) if method != "unconstrained_bc" else None
     env = env_factory(fault, oracle=oracle)
     try:
         result = run_episode(method, scenario, fault, policy, env, estimator, controller,
                              max_steps=max_steps, yield_threshold=yield_threshold)
         result.extra["perception_mode"] = mode
+        if regrasp_mode is not None:
+            result.extra["regrasp_mode"] = regrasp_mode
         return result
     finally:
         close = getattr(env, "close", None)
@@ -461,3 +485,34 @@ def run_benchmark(env_factory: Callable[..., Environment],
                      controller_factory, sensorless_mode=sensorless_mode, max_steps=max_steps,
                      yield_threshold=yield_threshold)
             for scenario, fault in scenarios for method in METHODS]
+
+
+def arm_label(method: str, regrasp_mode: RegraspMode) -> str:
+    return f"{method}/{regrasp_mode}"
+
+
+def label_arms(episodes: Iterable[EpisodeMetrics]) -> list[EpisodeMetrics]:
+    """Give each factorial arm its own method key, as `bench.stats` groups by method."""
+    return [replace(e, method=arm_label(e.method, e.extra["regrasp_mode"])) for e in episodes]
+
+
+def run_factorial(env_factory: Callable[..., Environment],
+                  estimator_factory: Callable[..., Estimator],
+                  controller_factory: Callable[..., Controller | None],
+                  policy: ActionChunkedBC, scenarios: Iterable[tuple[str, FaultSpec]], *,
+                  methods: Iterable[str] = FACTORIAL_METHODS,
+                  regrasp_modes: Iterable[RegraspMode] = REGRASP_MODES,
+                  sensorless_mode: str = "fused_sensorless",
+                  max_steps: int = 1000, yield_threshold: float = .001) -> list[EpisodeMetrics]:
+    """Cross every scenario with methods x regrasp_modes on identical fault specs.
+
+    The controller factory takes (method, regrasp_mode=...). Each episode
+    records its mode in `extra`. Use `label_arms` before tabulating.
+    """
+    arms = [(method, mode) for method in methods for mode in regrasp_modes]
+    if not arms or not set(arms) <= set(FACTORIAL_ARMS) or len(set(arms)) != len(arms):
+        raise ValueError("Expected distinct factorial methods and regrasp modes")
+    return [run_case(method, scenario, fault, policy, env_factory, estimator_factory,
+                     controller_factory, sensorless_mode=sensorless_mode, regrasp_mode=mode,
+                     max_steps=max_steps, yield_threshold=yield_threshold)
+            for scenario, fault in scenarios for method, mode in arms]

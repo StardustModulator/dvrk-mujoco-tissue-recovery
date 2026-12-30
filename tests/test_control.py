@@ -522,7 +522,8 @@ def test_yield_relief_keeps_pinch_and_reduces_speed_as_tension_falls():
     for t, force in [(0., 1.6), (.08, 1.05), (.12, .8)]:
         cmd = controller(replace(obs, timestamp=t), replace(warning, tension_hat_N=force), action)
         assert cmd.recovery_action is RecoveryAction.COMPLIANT_UNLOAD
-        assert cmd.jaw_pos_cmd == CLOSED and cmd.retry_count == 1
+        # Unloading keeps the bite, so the one regrasp stays available.
+        assert cmd.jaw_pos_cmd == CLOSED and cmd.retry_count == 0
         speed = cmd.ee_vel_cmd[2]
         if t == 0.:
             initial = speed
