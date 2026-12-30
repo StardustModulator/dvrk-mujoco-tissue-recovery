@@ -27,6 +27,7 @@ dvrk-demo = "dvrk_tissue_recovery.bench.demo:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"dvrk_tissue_recovery.bench" = ["friction_calibration_v5.json"]
 "dvrk_tissue_recovery.assets" = [
     "*.xml", "*.json", "meshes/*.stl", "meshes/*.obj", "meshes/*.mtl",
 ]

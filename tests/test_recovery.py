@@ -373,8 +373,9 @@ def test_rewind_calibration_stays_off_every_split(monkeypatch):
 @by_mode
 def test_matched_arms_on_a_physical_slip(mode):
     """Closed loop on a burned v4 dev seed. The twin controllers must replay exactly."""
-    rows = {e.method: e for e in run_integrated_factorial(1, 1001, scenarios=("wet_slip",),
-                                                          regrasp_modes=(mode,))}
+    rows = {e.method: e for e in run_integrated_factorial(
+        1, 1001, scenarios=("wet_slip",), regrasp_modes=(mode,), plant_model="matched",
+        observer_mode="legacy")}
     assert set(rows) == set(FACTORIAL_METHODS)
     for e in rows.values():
         assert e.slip_occurred and e.extra["retries"] == MAX_RETRIES

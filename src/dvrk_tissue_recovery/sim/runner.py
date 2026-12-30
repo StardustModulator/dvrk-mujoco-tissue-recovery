@@ -9,7 +9,7 @@ import numpy as np
 from ..contracts import CRTKObservation, FaultSpec, VisualEdgeObservation
 from ..crtk import CRTKArm
 from ..perception.rgb_tracker import RGBEdgeTracker, perturb_rgb
-from .disturbance import TransmissionDisturbance
+from .disturbance import AXIAL, PlantModel, TransmissionDisturbance
 from .evaluator import GroundTruthEvaluator, pad_forces
 from .faults import FaultInjector
 from .kinematics import ARM, DRIVEN, JAW_1, JAW_2, MOUNT, Kinematics, tool_pose
@@ -25,7 +25,8 @@ class DVRKTissueEnv:
     """
 
     def __init__(self, tissue_mode: str = "fast", *, fault_spec: FaultSpec = FaultSpec(),
-                 seed: int | None = None, control_dt: float = .01, oracle: bool = False):
+                 seed: int | None = None, control_dt: float = .01, oracle: bool = False,
+                 plant_model: PlantModel = "matched"):
         self.tissue_mode = tissue_mode
         self.model = m = build(tissue_mode=tissue_mode)
         if (m.joint("mount_y").id != MOUNT or
@@ -42,7 +43,7 @@ class DVRKTissueEnv:
             self._pads = [m.geom(f"arm/pad_{i}").id for i in (1, 2)]
             self._wrench = np.empty(6)
         self.faults = FaultInjector(m, fault_spec)
-        self.disturbance = TransmissionDisturbance(m)
+        self.disturbance = TransmissionDisturbance(m, plant_model=plant_model)
         self._kinematics = Kinematics(m, d)
         self._home = np.array([0., 0., START, 0., 0., 0., OPEN])
         self.arm = CRTKArm(self._kinematics.forward, self._kinematics.inverse,
@@ -80,7 +81,7 @@ class DVRKTissueEnv:
         m.actuator_biasprm[:] = self._bias
         d.qpos[ARM] = self._home[:6]
         d.qpos[JAW_1], d.qpos[JAW_2] = OPEN, -OPEN
-        d.ctrl[:] = d.qpos[DRIVEN]
+        d.ctrl[:] = self._command = d.qpos[DRIVEN].copy()
         # Establish the gravity-settled reference with the blades open.
         mj.mj_step(m, d, nstep=round(.08 / self.physics_dt))
         d.time = 0.
@@ -126,7 +127,8 @@ class DVRKTissueEnv:
         """Advance one command interval and publish exactly one new sample."""
         m, d = self.model, self.data
         positions, effort, torque = self.arm._advance()
-        start = d.ctrl.copy()
+        # The motor side of the cable. With backlash the shaft side lags it.
+        start = self._command.copy()
         target = np.empty(8)
         target[:7] = positions
         target[7] = -positions[6]
@@ -136,9 +138,11 @@ class DVRKTissueEnv:
         self._drive_mode(slice(6, 8), start, target, jaw_effort)
         closing = positions[6] < .06 if torque is None else torque < 0.
         delta = (target - start) / self._steps
+        self._command = start + self._steps * delta
+        geared = m.actuator_biasprm[AXIAL, 1] != 0.
         time = d.time
         for i in range(1, self._steps + 1):
-            d.ctrl[:] = start + i * delta
+            d.ctrl[:] = self.disturbance.transmit(start + i * delta, position_mode=geared)
             self.faults.apply(d)
             d.qfrc_applied[DRIVEN] = -self.disturbance.load(d.qvel[DRIVEN])
             mj.mj_step(m, d)

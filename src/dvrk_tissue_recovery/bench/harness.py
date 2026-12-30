@@ -94,6 +94,11 @@ def generate_scenarios(n_seeds: int = 100, seed: int = 0, *, tissue_mode: str = 
             yield name, BenchmarkFault(seed=s, requires_stop=name in UNRECOVERABLE, **faults[name])
 
 
+# Add a new generator here. The anti-leakage tests compare the bounds of each one
+# after v4 with the controller thresholds.
+FAULT_GENERATORS = {"v4": generate_scenarios}
+
+
 @dataclass(frozen=True)
 class Sample:
     """One timestamp. Only obs crosses the sensing boundary.
