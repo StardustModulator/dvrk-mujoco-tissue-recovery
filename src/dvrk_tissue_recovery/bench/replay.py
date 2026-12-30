@@ -7,6 +7,7 @@ from PIL import Image
 
 from ..contracts import FaultSpec, RecoveryAction, RegimeEstimate
 from ..control import ReleasePhase
+from ..control.recovery import BLACKOUT_TIMEOUT_S
 from ..sim import GroundTruthEvaluator
 from ..sim.scene import build
 from .demo import Telemetry
@@ -14,7 +15,9 @@ from .harness import run_episode
 from .ink import KEEP_OUT_RGBA
 from .integration import DEMO_FAULT, TissueEnvironment, controller_factory, estimator_factory
 
-BLACKOUT = FaultSpec(visual_occlusion=True, occlusion_start_s=.78, occlusion_duration_s=.72)
+# Just long enough for the protective stop.
+BLACKOUT = FaultSpec(visual_occlusion=True, occlusion_start_s=.78,
+                     occlusion_duration_s=BLACKOUT_TIMEOUT_S + .02)
 DURATION = 2.2
 FPS = 60
 VIEW_W, VIEW_H = 648, 352

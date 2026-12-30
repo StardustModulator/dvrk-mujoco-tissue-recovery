@@ -105,10 +105,10 @@ def test_every_method_carries_the_same_settings(mode):
         settings = {name: getattr(machinery, name) for name in names}
         assert settings == dict(
             profile=REGRASP_PROFILES[mode], max_retries=1,
-            recovery_time_s=REGRASP_PROFILES[mode].duration_s, occlusion_timeout_s=.70,
+            recovery_time_s=REGRASP_PROFILES[mode].duration_s, occlusion_timeout_s=.90,
             release_time_s=.20, unload_timeout_s=.45, release_threshold_N=.25,
             jaw_open_rad=.24, jaw_closed_rad=CLOSED, unload_uses_retry=False), method
-    assert MAX_RETRIES == 1 and BLACKOUT_TIMEOUT_S == .70
+    assert MAX_RETRIES == 1 and BLACKOUT_TIMEOUT_S == .90
 
 
 def test_modes_differ_only_in_the_profile():
@@ -193,19 +193,19 @@ def test_blackout_timer_latch_and_release(method, mode):
 
     assert not step(0.).auto_resume_locked
     # One visible sample restarts the timer.
-    for t in (.1, .79):
+    for t in (.1, .99):
         assert not step(t, BLIND).auto_resume_locked
-    assert not step(.8).auto_resume_locked
-    for t in (1., 1.69):
+    assert not step(1.).auto_resume_locked
+    for t in (1.1, 1.99):
         assert not step(t, BLIND).auto_resume_locked
-    cmd = step(1.70, BLIND)
+    cmd = step(2., BLIND)
     assert telemetry(cmd) == (RecoveryAction.RASE_STOP_RELEASE, SafetyTier.TIER2_RASE_STOP, 0, True,
                               ReleasePhase.SAFE_UNLOAD)
     assert cmd.ee_vel_cmd[2] > 0. and cmd.jaw_pos_cmd == CLOSED
     # Neither vision nor contact unlocks it.
-    freeze = step(1.71, force=0.)
+    freeze = step(2.01, force=0.)
     assert freeze.release_phase is ReleasePhase.SAFE_RELEASE_FREEZE and freeze.auto_resume_locked
-    for t in (1.81, 1.91, 5.):
+    for t in (2.11, 2.21, 5.):
         cmd = step(t)
         assert cmd.auto_resume_locked and not cmd.ee_vel_cmd.any()
     assert cmd.jaw_pos_cmd == control.supervisor.jaw_open_rad
@@ -216,7 +216,7 @@ def test_blackout_timer_latch_and_release(method, mode):
 @by_mode
 def test_latched_stop_commands_match_across_methods(mode):
     """The whole unload and release, not only the latch, on one shared trace."""
-    blackout = [dict(z=HOME - .0054, regime=BLIND, force=1.)] * 72
+    blackout = [dict(z=HOME - .0054, regime=BLIND, force=1.)] * (round(BLACKOUT_TIMEOUT_S / DT) + 2)
     unload = [dict(z=HOME - .0054 + .0004 * i, regime=BLIND, force=1. - .07 * i) for i in range(12)]
     trace = [dict(z=HOME - .0054, force=1.)] * 3 + blackout + unload + [dict(regime=OPEN_JAW)] * 30
     runs = [replay(method, mode, trace)[1] for method in FACTORIAL_METHODS]
@@ -789,10 +789,15 @@ def test_rewind_calibration_stays_off_every_split(monkeypatch):
     monkeypatch.setattr("dvrk_tissue_recovery.sim.DVRKTissueEnv", Recorder)
     assert harness.calibrate_rewind(ScriptedPolicy()) == 0.
     assert used == list(REWIND_CALIBRATION_SEEDS)
-    # No helper may name a held-out v5 seed until the frozen run is wired up.
+    # Only the split and the exposed seeds of the frozen run may name a held-out v5 seed.
+    allowed = {("harness", "V5_SPLIT_SEEDS"), ("v5_runner", "EXPOSED_SEEDS")}
     for path in sorted(Path(harness.__file__).parents[1].rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.Constant) and type(node.value) is int:
+        tree = ast.parse(path.read_text())
+        declared = {id(n) for a in tree.body if isinstance(a, ast.Assign)
+                    and (path.stem, getattr(a.targets[0], "id", None)) in allowed for n in ast.walk(a)}
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Constant) and type(node.value) is int
+                    and id(node) not in declared):
                 assert node.value not in range(8000, 8120), (path, node.lineno)
                 assert node.value not in range(9000, 9060), (path, node.lineno)
 

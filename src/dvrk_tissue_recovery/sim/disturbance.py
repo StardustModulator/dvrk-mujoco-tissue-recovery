@@ -13,6 +13,9 @@ the readout noise:
 - "mismatched" is the primary v5 plant. Friction is LuGre with a Stribeck curve,
   the seal drag saturates as a power law and depends on direction, and the cable
   has backlash. No observer model contains these terms.
+- "mismatched_alt_seal" is the same installation with another seal curve, one
+  that keeps rising with speed. Out of distribution only: the observer's frozen
+  calibration has never seen it.
 """
 from __future__ import annotations
 
@@ -20,8 +23,11 @@ from typing import Literal
 
 import numpy as np
 
-PlantModel = Literal["matched", "mismatched"]
-PLANT_MODELS: tuple[PlantModel, ...] = ("matched", "mismatched")
+PlantModel = Literal["matched", "mismatched", "mismatched_alt_seal"]
+PLANT_MODELS: tuple[PlantModel, ...] = ("matched", "mismatched", "mismatched_alt_seal")
+SealCurve = Literal["saturating", "rising"]
+SEAL_CURVES: dict[PlantModel, SealCurve] = {
+    "mismatched": "saturating", "mismatched_alt_seal": "rising"}
 AXIAL = 2
 # Independent child stream for the plant. Stream 1 is the camera noise.
 PLANT_STREAM = 3
@@ -41,8 +47,12 @@ class LuGreInsertion:
     _seal_N = .27
     _mass_kg = .22
 
-    def __init__(self, rng: np.random.Generator, dt: float) -> None:
+    def __init__(self, rng: np.random.Generator, dt: float,
+                 seal_curve: SealCurve = "saturating") -> None:
+        if seal_curve not in SEAL_CURVES.values():
+            raise ValueError(f"Unknown seal curve {seal_curve!r}")
         self.dt = dt
+        self.seal_curve = seal_curve
         self.sliding_N = self._sliding_N * rng.uniform(.60, 1.50)
         self.static_N = self.sliding_N * rng.uniform(1.2, 1.8)
         self.stribeck_mps = rng.uniform(.001, .006)
@@ -50,7 +60,8 @@ class LuGreInsertion:
         self.viscous = 3. * rng.uniform(.65, 1.45)
         self.bristle_damping = max(
             0., 2. * np.sqrt(self.stiffness * self._mass_kg) - self.viscous)
-        # Separate lips resist insertion and withdrawal.
+        # Separate lips resist insertion and withdrawal. Both curves make the same
+        # draws, so one seed is one installation and only the seal differs.
         self.seal_N = self._seal_N * rng.uniform(.55, 1.55, size=2)
         self.seal_speed_mps = rng.uniform(.002, .010)
         self.seal_power = rng.uniform(1.1, 1.9)
@@ -59,7 +70,14 @@ class LuGreInsertion:
         self.shaft_command: float | None = None
 
     def seal(self, v: float) -> float:
-        """Rises with speed from zero and saturates, unlike a drag peaking at low speed."""
+        """Rises with speed from zero, unlike a drag peaking at low speed.
+
+        The saturating curve is a power law. The alternative grows with the square
+        root of speed above a Coulomb step, so it never levels off.
+        """
+        if self.seal_curve == "rising":
+            scale = self.seal_N[int(v > 0.)] / self._seal_N
+            return float(scale * (.15 + .24 * np.sqrt(abs(v) / .02)) * np.tanh(v / .003))
         r = (abs(v) / self.seal_speed_mps)**self.seal_power
         return float(np.sign(v) * self.seal_N[int(v > 0.)] * r / (1. + r))
 
@@ -104,7 +122,7 @@ class TransmissionDisturbance:
         self.reset(seed)
 
     def reset(self, seed: int) -> None:
-        mismatched = self.plant_model == "mismatched"
+        mismatched = self.plant_model != "matched"
         # The v4 stream repeats the first draws of generate_scenarios(seed), so
         # fault severity and friction are coupled there. Never reuse it.
         self._rng = rng = np.random.default_rng([seed, PLANT_STREAM] if mismatched else seed)
@@ -127,7 +145,7 @@ class TransmissionDisturbance:
             self._model.dof_frictionloss[axial] = self._base_frictionloss[AXIAL]
             self._model.dof_damping[axial] = self._base_damping[AXIAL]
             self._cable_preload[AXIAL] = self._seal_scale = 0.
-            self.insertion = LuGreInsertion(rng, self.dt)
+            self.insertion = LuGreInsertion(rng, self.dt, SEAL_CURVES[self.plant_model])
 
     def transmit(self, command: np.ndarray, *, position_mode: bool = True) -> np.ndarray:
         """Shaft-side actuator command. The encoder reads the shaft, not this."""

@@ -89,7 +89,7 @@ The pooled completion difference is +12.50 points vs `simple_backoff_stop` (124/
 
 This held-out comparison is therefore **staged recoil-clearance regrasp vs direct regrasp under low-friction slips (μ ∈ [0.090, 0.105])**. It does not show that sensorless estimation or the CBF alone produced the +12.50 point difference. FIG. 01 marks the direct-regrasp methods with *.
 
-Since v4, [`control/recovery.py`](src/dvrk_tissue_recovery/control/recovery.py) holds one regrasp, one retry, one blackout timer and one latched stop for all five supervised methods, and each runs with `regrasp_mode="staged"` or `"direct"`. The current code therefore does not reproduce the v4 slip results of `qp_supervisor_direct` and `simple_backoff_stop`. Use the tag for that. With a matched mode, `qp_supervisor_direct` and `sensorless_cbf_recovery` are the same controller.
+Since v4, [`control/recovery.py`](src/dvrk_tissue_recovery/control/recovery.py) holds one regrasp, one retry, one blackout timer and one latched stop for all five supervised methods, and each runs with `regrasp_mode="staged"` or `"direct"`. The current code therefore does not reproduce the v4 slip results of `qp_supervisor_direct` and `simple_backoff_stop`. The timer is now 0.90 s, chosen on v5 development seeds. Use the tag for v4. With a matched mode, `qp_supervisor_direct` and `sensorless_cbf_recovery` are the same controller.
 
 ### Physical slip recovery
 

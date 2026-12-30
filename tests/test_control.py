@@ -582,7 +582,7 @@ def test_identical_boundary_and_protective_release(method):
     from dvrk_tissue_recovery.bench.integration import controller_factory
 
     control = controller_factory(method)
-    assert control.supervisor.occlusion_timeout_s == .70
+    assert control.supervisor.occlusion_timeout_s == .90
     action = np.r_[PULL, CLOSED]
     loaded = estimate(force=1., strain=.15)
 
@@ -592,16 +592,16 @@ def test_identical_boundary_and_protective_release(method):
 
     assert not step(0., False).auto_resume_locked
     assert not step(.1, True).auto_resume_locked
-    assert not step(.79, True).auto_resume_locked
-    assert not step(.8, False).auto_resume_locked  # vision returned right on the boundary
-    assert not step(1., True).auto_resume_locked
-    assert not step(1.69, True).auto_resume_locked
-    unload = step(1.70, True)
+    assert not step(.99, True).auto_resume_locked
+    assert not step(1., False).auto_resume_locked  # vision returned right on the boundary
+    assert not step(1.1, True).auto_resume_locked
+    assert not step(1.99, True).auto_resume_locked
+    unload = step(2., True)
     assert unload.auto_resume_locked and unload.release_phase is ReleasePhase.SAFE_UNLOAD
     assert unload.ee_vel_cmd[2] > 0. and unload.jaw_pos_cmd == CLOSED
-    release = step(1.71, False, estimate(force=0., strain=0.))
+    release = step(2.01, False, estimate(force=0., strain=0.))
     assert release.auto_resume_locked and release.release_phase is ReleasePhase.SAFE_RELEASE_FREEZE
     assert not release.ee_vel_cmd.any()
-    assert step(2., False).jaw_pos_cmd == control.supervisor.jaw_open_rad
+    assert step(2.3, False).jaw_pos_cmd == control.supervisor.jaw_open_rad
     control.operator_reset()
-    assert not step(2.1, False).auto_resume_locked
+    assert not step(2.4, False).auto_resume_locked

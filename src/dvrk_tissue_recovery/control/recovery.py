@@ -31,7 +31,9 @@ REGRASP_MODES: tuple[RegraspMode, ...] = ("staged", "direct")
 # One regrasp per episode for every method and both modes. Losing the new bite
 # calls for release, not another pull.
 MAX_RETRIES = 1
-BLACKOUT_TIMEOUT_S = .70
+# The longest blackout that qualified on the v5 development seeds (pre-registration,
+# section 6.4). v4 used 0.70 s, which was also a boundary of its fault ranges.
+BLACKOUT_TIMEOUT_S = .90
 # The 0.4 mm reserve over the hold goal covers servo and grasp motion.
 HOLD_M = .0054
 

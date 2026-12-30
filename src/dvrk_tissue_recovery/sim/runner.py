@@ -154,7 +154,8 @@ class DVRKTissueEnv:
         for i in range(1, self._steps + 1):
             d.ctrl[:] = self.disturbance.transmit(start + i * delta, position_mode=geared)
             self.faults.apply(d)
-            d.qfrc_applied[DRIVEN] = -self.disturbance.load(d.qvel[DRIVEN])
+            d.qfrc_applied[DRIVEN] = (self.faults.drive_load(d)
+                                      - self.disturbance.load(d.qvel[DRIVEN]))
             mj.mj_step(m, d)
             self.evaluator.update(closing, self.physics_dt)
         # mj_step integrates qpos after evaluating contacts. Synchronize all

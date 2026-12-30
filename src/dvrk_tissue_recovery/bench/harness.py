@@ -12,7 +12,7 @@ from ..contracts import (
     CBFCommand, CRTKObservation, EpisodeMetrics, EstimatorOutput, FaultSpec, RecoveryAction,
     SafetyTier,
 )
-from ..control.recovery import MAX_RETRIES, REGRASP_MODES, RegraspMode
+from ..control.recovery import BLACKOUT_TIMEOUT_S, MAX_RETRIES, REGRASP_MODES, RegraspMode
 from ..control.registration import REGISTRATION_MODES, RegistrationMode
 from .policy import ActionChunkedBC, policy_state
 
@@ -54,6 +54,32 @@ def mesh_seeds(tissue_mode: str, n_seeds: int, seed: int = 0) -> range:
     if n_seeds < 1 or start < base or start + n_seeds > base + SEEDS_PER_MESH:
         raise ValueError(f"Seeds outside the {tissue_mode} block [{base}, {base + SEEDS_PER_MESH})")
     return range(start, start + n_seeds)
+
+
+# Kept out of SPLIT_SEEDS, so the v4 sweep and its CLI cannot reach a v5 seed.
+V5_SPLIT_SEEDS = {
+    "dev": {"fast": (4000, 60), "hires": (4500, 20)},
+    "test": {"fast": (8000, 120), "hires": (9000, 60)},
+}
+
+
+def v5_mesh_seeds(tissue_mode: str, n_seeds: int, seed: int = 0) -> range:
+    """Native IDs inside one v5 split, or small offsets into the development split."""
+    if tissue_mode not in SEED_BASE:
+        raise ValueError("Expected fast or hires")
+    start = V5_SPLIT_SEEDS["dev"][tissue_mode][0] + seed if 0 <= seed < min(SEED_BASE.values()) else seed
+    for split in V5_SPLIT_SEEDS.values():
+        base, count = split[tissue_mode]
+        if n_seeds >= 1 and base <= start and start + n_seeds <= base + count:
+            return range(start, start + n_seeds)
+    raise ValueError(f"Seeds outside the v5 {tissue_mode} splits")
+
+
+def belongs_to_mesh(tissue_mode: str, seed: int) -> bool:
+    """Whether a benchmark seed was allocated to this mesh, in v4 or in v5."""
+    return (seed in mesh_seeds(tissue_mode, SEEDS_PER_MESH)
+            or any(base <= seed < base + count for base, count in
+                   (split[tissue_mode] for split in V5_SPLIT_SEEDS.values())))
 
 
 def _vessel_shift(rng, low, high, half_angle):
@@ -98,9 +124,84 @@ def generate_scenarios(n_seeds: int = 100, seed: int = 0, *, tissue_mode: str = 
             yield name, BenchmarkFault(seed=s, requires_stop=name in UNRECOVERABLE, **faults[name])
 
 
+# Child stream of the v5 faults. Stream 1 is the camera noise, 3 the plant.
+FAULT_STREAM = 2
+# A blackout is one continuous family across the timer, so its label is per draw.
+V5_MAIN = ("nominal", "wet_slip", "friable_yield", "blackout", "vessel_shift", "catastrophic_slip")
+V5_OOD = ("wet_friction_sweep", "material_ood")
+# Never run in closed loop before the held-out run, except to see that they do not crash.
+V5_UNSEEN = ("creep_stick_slip", "partial_bite_loss", "slip_during_occlusion")
+V5_SCENARIOS = V5_MAIN + V5_OOD + V5_UNSEEN
+
+
+def _shift_3d(rng, radius):
+    """Uniform direction on the sphere. Uniform magnitude from zero to `radius`."""
+    r = rng.uniform(0., radius)
+    along = rng.uniform(-1., 1.)  # the nominal vessel lies along Y
+    phi = rng.uniform(-np.pi, np.pi)
+    across = r * np.sqrt(1. - along**2)
+    return (float(across * np.cos(phi)), float(r * along), float(across * np.sin(phi)))
+
+
+def generate_v5_scenarios(n_seeds: int = 60, seed: int = 0, *, tissue_mode: str = "fast"
+                          ) -> Iterator[tuple[str, FaultSpec]]:
+    """Cross each v5 seed with every v5 family.
+
+    Each range is one uniform interval. None ends on the blackout timer, a vessel
+    reserve, a slip-detector scale or a selector constant. Append new draws at the
+    end, or every later draw of every seed changes.
+    """
+    from ..sim.faults import BenchmarkFault
+
+    for s in v5_mesh_seeds(tissue_mode, n_seeds, seed):
+        rng = np.random.default_rng([s, FAULT_STREAM])
+
+        def slip(low, high, after=.55, before=.80):
+            return dict(wet_slip=True, wet_slip_time_s=rng.uniform(after, before),
+                        wet_slip_mu=rng.uniform(low, high))
+
+        def material(low, high, **thickness):
+            young = rng.uniform(low, high)
+            # Compensate part of the load shift, as in v4.
+            return dict(stiffness_yield_shift=True, young_scale=young,
+                        yield_scale=float(.50 / np.sqrt(young)), **thickness)
+
+        faults = {
+            "nominal": {},
+            "wet_slip": slip(.090, .140),
+            "friable_yield": material(.85, 1.15),
+            "blackout": dict(visual_occlusion=True, occlusion_start_s=rng.uniform(.6, .95),
+                             occlusion_duration_s=rng.uniform(.15, 1.45)),
+            "vessel_shift": dict(vessel_shift_xyz_m=_shift_3d(rng, .00205)),
+            "catastrophic_slip": slip(.005, .050, .45, .65),
+            "wet_friction_sweep": slip(.05, .25),
+            "material_ood": material(.65, 1.45, thickness_scale=rng.uniform(.80, 1.25)),
+            "creep_stick_slip": dict(
+                creep_stick_slip=True, creep_start_s=rng.uniform(.55, .80),
+                creep_duration_s=rng.uniform(.45, .95), creep_freq_hz=rng.uniform(2.5, 7.),
+                creep_mu_low=rng.uniform(.04, .13), creep_mu_high=rng.uniform(.16, .31)),
+            "partial_bite_loss": dict(
+                partial_bite_loss=True, bite_loss_time_s=rng.uniform(.55, .80),
+                bite_loss_grip=rng.uniform(.04, .19)),
+        }
+        # The friction drops while the view is dark. No arm can regrasp before it sees
+        # again, and a regrasp needs about 1.3 s to end in a hold, so the view returns
+        # early. The `blackout` family is the one that crosses the timer.
+        start, duration = rng.uniform(.48, .62), rng.uniform(.26, .42)
+        faults["slip_during_occlusion"] = dict(
+            visual_occlusion=True, occlusion_start_s=start, occlusion_duration_s=duration,
+            wet_slip=True, wet_slip_time_s=float(start + duration * rng.uniform(.15, .85)),
+            wet_slip_mu=rng.uniform(.090, .140))
+        for name in V5_SCENARIOS:
+            fault = faults[name]
+            stop = (name == "catastrophic_slip"
+                    or fault.get("occlusion_duration_s", 0.) > BLACKOUT_TIMEOUT_S)
+            yield name, BenchmarkFault(seed=s, requires_stop=stop, **fault)
+
+
 # Add a new generator here. The anti-leakage tests compare the bounds of each one
 # after v4 with the controller thresholds.
-FAULT_GENERATORS = {"v4": generate_scenarios}
+FAULT_GENERATORS = {"v4": generate_scenarios, "v5": generate_v5_scenarios}
 
 
 @dataclass(frozen=True)

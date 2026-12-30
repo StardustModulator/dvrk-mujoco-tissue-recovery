@@ -9,12 +9,12 @@ from functools import partial
 import numpy as np
 
 from ..contracts import FaultSpec, RecoveryAction, RegimeEstimate
-from ..control.recovery import MAX_RETRIES
+from ..control.recovery import BLACKOUT_TIMEOUT_S, MAX_RETRIES
 from .calibration import load_calibration
 from .demo import Telemetry, render_split_screen_video, tissue_perimeter
 from .harness import (
-    FACTORIAL_METHODS, REGISTRATION_METHODS, REGRASP_MODES, SEEDS_PER_MESH, Sample,
-    generate_scenarios, mesh_seeds, run_benchmark, run_episode, run_factorial,
+    FACTORIAL_METHODS, REGISTRATION_METHODS, REGRASP_MODES, Sample, belongs_to_mesh,
+    generate_scenarios, run_benchmark, run_episode, run_factorial,
 )
 from .policy import ActionChunkedBC, scripted_demos
 
@@ -42,13 +42,13 @@ class TissueEnvironment:
         from ..sim.faults import BenchmarkFault
 
         if isinstance(fault, BenchmarkFault):
-            if fault.seed not in mesh_seeds(tissue_mode, SEEDS_PER_MESH):
+            if not belongs_to_mesh(tissue_mode, fault.seed):
                 raise ValueError("Benchmark fault seed does not belong to this mesh")
             self.requires_stop = fault.requires_stop
         else:
             # Ad hoc experiments use the same protocol thresholds.
             self.requires_stop = (
-                (fault.visual_occlusion and fault.occlusion_duration_s > .70)
+                (fault.visual_occlusion and fault.occlusion_duration_s > BLACKOUT_TIMEOUT_S)
                 or (fault.wet_slip and fault.wet_slip_mu <= .05))
 
         self.env = DVRKTissueEnv(tissue_mode, fault_spec=fault, control_dt=1 / CONTROL_HZ, oracle=oracle,

@@ -590,6 +590,29 @@ def test_only_the_oracle_flag_publishes_the_true_vessel_pose():
 DRAW_IDS = range(100_000, 102_000)
 
 
+def _v5_fault_draws(monkeypatch):
+    """Every number that any v5 family draws, and the size and direction of its shift."""
+    monkeypatch.setattr(harness, "v5_mesh_seeds", lambda mesh, n, seed: range(seed, seed + n))
+    columns = {}
+    for name, fault in harness.generate_v5_scenarios(len(DRAW_IDS), DRAW_IDS.start):
+        row = {k: v for k, v in vars(fault).items() if type(v) in (int, float) and k != "seed"}
+        x, y, z = fault.vessel_shift_xyz_m
+        row.update(shift=np.linalg.norm([x, y, z]), across=np.hypot(x, z), along=y, angle=np.arctan2(z, x))
+        for field, value in row.items():
+            columns.setdefault(f"{name}.{field}", []).append(value)
+    return {k: np.array(v) for k, v in columns.items() if np.ptp(v) > 0}
+
+
+def test_v5_faults_are_independent_of_every_plant(monkeypatch):
+    faults = _v5_fault_draws(monkeypatch)
+    assert {"material_ood.thickness_scale", "creep_stick_slip.creep_freq_hz", "vessel_shift.along",
+            "partial_bite_loss.bite_loss_grip", "blackout.occlusion_duration_s"} <= set(faults)
+    for plant_model in PLANT_MODELS:
+        plant = _plant_draws(plant_model)
+        table = np.corrcoef([*faults.values(), *plant.values()])[:len(faults), len(faults):]
+        assert np.abs(table).max() < .1, plant_model
+
+
 def _fault_draws(monkeypatch):
     monkeypatch.setattr(harness, "mesh_seeds", lambda mesh, n, seed: range(seed, seed + n))
     columns = {}
@@ -617,7 +640,7 @@ def _plant_draws(plant_model):
             for name, value in vars(p.insertion).items():
                 if name == "seal_N":
                     row.update(seal_down=value[0], seal_up=value[1])
-                elif name not in ("dt", "deflection", "shaft_command"):
+                elif name not in ("dt", "deflection", "shaft_command", "seal_curve"):
                     # `viscous` above is the scale of the other seven drives.
                     row["lugre_viscous" if name == "viscous" else name] = value
         for name, value in row.items():
@@ -756,12 +779,11 @@ def test_no_threshold_equals_a_v5_fault_boundary(monkeypatch):
                   for g in harness.FAULT_GENERATORS.values()}
     assert set(_fault_generators()) == registered
     for version, generator in harness.FAULT_GENERATORS.items():
-        collisions = _collisions(_generator_bounds(monkeypatch, generator), thresholds)
+        bounds = _generator_bounds(monkeypatch, generator)
         if version == "v4":
-            # Frozen and disclosed: 0.70 s is both the timer and the label.
-            assert collisions == {f"{m} blackout timer" for m in harness.FACTORIAL_METHODS}
-        else:
-            assert not collisions, version
+            # Frozen and disclosed: 0.70 s was the timer and the label at the v4 tag.
+            assert .70 in bounds and _collisions(bounds, {"v4 timer": .70})
+        assert not _collisions(bounds, thresholds), version
 
 
 def test_threshold_check_sees_named_and_derived_bounds(monkeypatch):
