@@ -17,11 +17,12 @@ from .ink import BLUE, CARD, GOLD, GREEN, INK, MUTED, PAPER, RULE, RUST, TINT, S
 
 WIDTH, HEIGHT = 1280, 720  # independent single-camera API
 MOVIE_SIZE = 1440, 810
-DEFAULT_VIDEO = Path("demo/dvrk_tissue_recovery_demo.mp4")
+# Ignored by git. The archived v3 clip in demo/ must not be overwritten.
+DEFAULT_VIDEO = Path(".work/demo.mp4")
 TIERS = {
-    SafetyTier.NOMINAL: ("TIER-0  /  NOMINAL", GREEN, "shield"),
-    SafetyTier.TIER1_RECOVERY: ("RASE  /  TIER 1", GOLD, "alert"),
-    SafetyTier.TIER2_RASE_STOP: ("RASE  /  TIER 2", RUST, "lock"),
+    SafetyTier.NOMINAL: ("TIER-0 / NOMINAL", GREEN, "shield"),
+    SafetyTier.TIER1_RECOVERY: ("dVRK TISSUE RECOVERY / TIER 1", GOLD, "alert"),
+    SafetyTier.TIER2_RASE_STOP: ("dVRK TISSUE RECOVERY / TIER 2", RUST, "lock"),
 }
 
 
@@ -93,11 +94,15 @@ def _encode(pages, dest, size, fps, preview=None):
     return dest
 
 
-def _tier(page, t, x, y):
+def _tier(page, t, x, y, *, right=None):
+    """Size the pill to its label. Give `right` to align the far edge instead of x."""
     label, accent, icon = TIERS[SafetyTier(t.safety_tier)]
-    page.box(x, y-19, x+224, y+19, TINT[accent], accent, 19)
+    width = 62 + page.mono_width(label, 15, bold=True)
+    if right is not None:
+        x = right - width
+    page.box(x, y-19, x+width, y+19, TINT[accent], accent, 19)
     page.icon(x+24, y, icon, accent, 22)
-    page.mono(x+44, y, label, 17, INK, bold=True)
+    page.mono(x+44, y, label, 15, INK, bold=True)
 
 
 def _traction(page, data, i, limit, duration, *, x=30, y=523, width=902, upper=4):
@@ -178,7 +183,7 @@ def _header(page, act, t):
     name = "WET SLIP" if act == 1 else "TWO-PHASE SAFE PATIENT RELEASE"
     page.mono(498, 29, f"ACT 0{act}   /   {name}", 16, BLUE, bold=True)
     page.text(497, 68, t.status, 28, bold=True)
-    _tier(page, t, 1186, 38)
+    _tier(page, t, None, 38, right=1410)
     page.mono(1298, 79, f"{t.speed:.2f}×   /   {t.time_s:.3f} s", 17, INK, anchor="mm")
 
 

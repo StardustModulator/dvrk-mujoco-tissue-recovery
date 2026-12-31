@@ -1,0 +1,44 @@
+{
+  "plant_model": "mismatched",
+  "inputs": "CRTK joint position, velocity and motor effort, open jaws",
+  "fit_seeds": {
+    "fast": [
+      4000,
+      4039
+    ]
+  },
+  "validation_seeds": {
+    "fast": [
+      4040,
+      4059
+    ],
+    "hires": [
+      4500,
+      4519
+    ]
+  },
+  "speeds_mps": [
+    0.001,
+    0.002,
+    0.005,
+    0.01,
+    0.02
+  ],
+  "stroke_m": 0.01,
+  "validation_residual": {
+    "calibrated_N": 0.6091326303929409,
+    "v4_constants_N": 0.7311485910532973
+  },
+  "friction": {
+    "offset_N": -0.1956999148501291,
+    "preload_N": 1.0884656097857672,
+    "coulomb_N": 0.0,
+    "seal_N": 0.4913785891612107,
+    "viscous_Ns_per_m": 8.810172805046324,
+    "takeup_m": 0.0003377239221105023,
+    "smoothing_mps": 0.000979018817813735,
+    "seal_speed_mps": 0.001184606982789078,
+    "current_std_N": 0.8872708329549001,
+    "uncertainty_N": 0.6091326303929409
+  }
+}

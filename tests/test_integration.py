@@ -15,11 +15,13 @@ import pytest
 from dvrk_tissue_recovery.bench.harness import (
     METHODS, SCENARIOS, UNRECOVERABLE, generate_scenarios, run_case, run_episode,
 )
+from dvrk_tissue_recovery.bench import replay
 from dvrk_tissue_recovery.bench.integration import (
     DURATION_S, TissueEnvironment, controller_factory, estimator_factory,
 )
 from dvrk_tissue_recovery.bench.policy import ActionChunkedBC, scripted_demos
 from dvrk_tissue_recovery.contracts import FaultSpec
+from dvrk_tissue_recovery.control.recovery import BLACKOUT_TIMEOUT_S
 from dvrk_tissue_recovery.sim import DVRKTissueEnv, evaluator
 from dvrk_tissue_recovery.sim.evaluator import vessel_clearance
 from dvrk_tissue_recovery.bench.sweep import _restore, paired_cases, summarize, summarize_ablations
@@ -85,8 +87,11 @@ def test_paired_wet_slip(policy, tmp_path):
     assert all(not r.extra["requires_stop"] for r in results)
     assert not filtered.completed and filtered.extra["interventions"] > 0
     assert not filtered.recovered and filtered.extra["retries"] == 0
+    # With one regrasp the direct mode loses this bite too, and stops solving.
+    assert rules.rase_escalated and rules.extra["retries"] == 1
+    assert rules.extra["safe_freeze_s"] > rules.extra["rase_latch_s"]
     for r in (raw, rules, filtered, learned, full, oracle):
-        assert r.extra["qp_solves"] >= r.steps and r.median_qp_ms > 0
+        assert r.extra["qp_solves"] >= (r.steps if r is not rules else 1) and r.median_qp_ms > 0
         assert not r.nogo_violated and not r.plastic_yield_violated
     for r in (learned, full, oracle):
         assert r.completed and r.recovered and not r.rase_escalated
@@ -166,7 +171,8 @@ def test_moving_mount_velocity_and_masked_landmarks():
         env.close()
 
 
-@pytest.mark.parametrize("duration,stop", [(.50, False), (.70, False), (.71, True), (1.0, True)])
+@pytest.mark.parametrize("duration,stop", [(.50, False), (BLACKOUT_TIMEOUT_S, False),
+                                           (BLACKOUT_TIMEOUT_S + .01, True), (1.2, True)])
 @pytest.mark.slow
 def test_visual_outage_and_latched_stop(policy, duration, stop):
     fault = FaultSpec(visual_occlusion=True, occlusion_start_s=.65, occlusion_duration_s=duration)
@@ -180,6 +186,20 @@ def test_visual_outage_and_latched_stop(policy, duration, stop):
     assert not result.false_positive_escalation
     if not stop:
         assert result.completed and not result.plastic_yield_violated
+
+
+def test_demo_blackout_outlasts_the_timer_within_the_recording():
+    fault = replay.BLACKOUT
+    assert BLACKOUT_TIMEOUT_S < fault.occlusion_duration_s < BLACKOUT_TIMEOUT_S + .1
+    # The unload may take 0.45 s before the jaws open.
+    assert fault.occlusion_start_s + BLACKOUT_TIMEOUT_S + .45 < replay.DURATION
+
+
+@pytest.mark.slow
+def test_demo_blackout_ends_in_a_complete_release():
+    """The second act of the demo without rendering the video."""
+    frames, _ = replay._episode(replay.BLACKOUT)
+    assert "Safe stop latched" in dict(frames[-1].events)
 
 
 @pytest.mark.slow
@@ -251,7 +271,7 @@ def test_strip_fusion_responds_to_motor_jaw_and_visual_channels():
 
 
 @pytest.mark.parametrize("scenario", UNRECOVERABLE)
-@pytest.mark.parametrize("method", ("strip_rules_only", "simple_backoff_stop", *METHODS[-2:]))
+@pytest.mark.parametrize("method", ("qp_supervisor_direct", "simple_backoff_stop", *METHODS[-2:]))
 @pytest.mark.slow
 def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     fault = dict(generate_scenarios(1))[scenario]
@@ -267,10 +287,11 @@ def test_unrecoverable_strata_trigger_latched_rase(policy, scenario, method):
     assert 0 <= timing["time_to_escalation_s"] <= timing["time_to_safe_stop_s"] < DURATION_S
     if scenario == "catastrophic_slip":
         assert result.slip_occurred and not result.extra["terminal_hold"]
-        assert result.extra["retries"] == (2 if method == "strip_rules_only" else 1)
+        assert result.extra["retries"] == 1  # one regrasp for every method
     else:
         assert "occluded" in result.extra["regimes"]
-        assert .7 - 1e-9 <= timing["time_to_escalation_s"] <= .71 + 1e-9
+        late = timing["time_to_escalation_s"] - BLACKOUT_TIMEOUT_S
+        assert -1e-9 <= late <= .01 + 1e-9
 
 
 @pytest.mark.slow

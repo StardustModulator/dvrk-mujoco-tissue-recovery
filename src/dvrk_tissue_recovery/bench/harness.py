@@ -12,11 +12,24 @@ from ..contracts import (
     CBFCommand, CRTKObservation, EpisodeMetrics, EstimatorOutput, FaultSpec, RecoveryAction,
     SafetyTier,
 )
+from ..control.recovery import BLACKOUT_TIMEOUT_S, MAX_RETRIES, REGRASP_MODES, RegraspMode
+from ..control.registration import REGISTRATION_MODES, RegistrationMode
 from .policy import ActionChunkedBC, policy_state
 
 BC_METHODS = ("unconstrained_bc", "raw_bc_cbf", "bc_cbf_recovery")
-METHODS = (*BC_METHODS, "strip_rules_only", "reactive_admittance", "simple_backoff_stop",
+METHODS = (*BC_METHODS, "qp_supervisor_direct", "reactive_admittance", "simple_backoff_stop",
            "cbf_no_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf")
+# The v5 factorial crosses these five with every regrasp mode. All share one
+# retry budget, blackout timer and latched stop (control/recovery.py).
+# With a matched mode qp_supervisor_direct and sensorless_cbf_recovery are the
+# same controller, so the ten arms hold eight distinct ones. The duplicates
+# check determinism and are never independent evidence.
+FACTORIAL_METHODS = ("sensorless_cbf_recovery", "simple_backoff_stop", "qp_supervisor_direct",
+                     "dv5_wrist_ft_cbf", "bc_cbf_recovery")
+FACTORIAL_ARMS = tuple((method, mode) for method in FACTORIAL_METHODS for mode in REGRASP_MODES)
+# Methods whose vessel barrier follows a registration mode. The backoff has none
+# before its stop. The pre-registration crosses only the first with these modes.
+REGISTRATION_METHODS = tuple(m for m in FACTORIAL_METHODS if m != "simple_backoff_stop")
 SENSORLESS_MODES = ("motor_only", "rgb_only", "fused_sensorless")
 # Out-of-margin registration is a stress test, scored for completion and
 # vessel intrusion like any other trial without a required stop.
@@ -41,6 +54,32 @@ def mesh_seeds(tissue_mode: str, n_seeds: int, seed: int = 0) -> range:
     if n_seeds < 1 or start < base or start + n_seeds > base + SEEDS_PER_MESH:
         raise ValueError(f"Seeds outside the {tissue_mode} block [{base}, {base + SEEDS_PER_MESH})")
     return range(start, start + n_seeds)
+
+
+# Kept out of SPLIT_SEEDS, so the v4 sweep and its CLI cannot reach a v5 seed.
+V5_SPLIT_SEEDS = {
+    "dev": {"fast": (4000, 60), "hires": (4500, 20)},
+    "test": {"fast": (8000, 120), "hires": (9000, 60)},
+}
+
+
+def v5_mesh_seeds(tissue_mode: str, n_seeds: int, seed: int = 0) -> range:
+    """Native IDs inside one v5 split, or small offsets into the development split."""
+    if tissue_mode not in SEED_BASE:
+        raise ValueError("Expected fast or hires")
+    start = V5_SPLIT_SEEDS["dev"][tissue_mode][0] + seed if 0 <= seed < min(SEED_BASE.values()) else seed
+    for split in V5_SPLIT_SEEDS.values():
+        base, count = split[tissue_mode]
+        if n_seeds >= 1 and base <= start and start + n_seeds <= base + count:
+            return range(start, start + n_seeds)
+    raise ValueError(f"Seeds outside the v5 {tissue_mode} splits")
+
+
+def belongs_to_mesh(tissue_mode: str, seed: int) -> bool:
+    """Whether a benchmark seed was allocated to this mesh, in v4 or in v5."""
+    return (seed in mesh_seeds(tissue_mode, SEEDS_PER_MESH)
+            or any(base <= seed < base + count for base, count in
+                   (split[tissue_mode] for split in V5_SPLIT_SEEDS.values())))
 
 
 def _vessel_shift(rng, low, high, half_angle):
@@ -83,6 +122,86 @@ def generate_scenarios(n_seeds: int = 100, seed: int = 0, *, tissue_mode: str = 
         }
         for name in SCENARIOS:
             yield name, BenchmarkFault(seed=s, requires_stop=name in UNRECOVERABLE, **faults[name])
+
+
+# Child stream of the v5 faults. Stream 1 is the camera noise, 3 the plant.
+FAULT_STREAM = 2
+# A blackout is one continuous family across the timer, so its label is per draw.
+V5_MAIN = ("nominal", "wet_slip", "friable_yield", "blackout", "vessel_shift", "catastrophic_slip")
+V5_OOD = ("wet_friction_sweep", "material_ood")
+# Never run in closed loop before the held-out run, except to see that they do not crash.
+V5_UNSEEN = ("creep_stick_slip", "partial_bite_loss", "slip_during_occlusion")
+V5_SCENARIOS = V5_MAIN + V5_OOD + V5_UNSEEN
+
+
+def _shift_3d(rng, radius):
+    """Uniform direction on the sphere. Uniform magnitude from zero to `radius`."""
+    r = rng.uniform(0., radius)
+    along = rng.uniform(-1., 1.)  # the nominal vessel lies along Y
+    phi = rng.uniform(-np.pi, np.pi)
+    across = r * np.sqrt(1. - along**2)
+    return (float(across * np.cos(phi)), float(r * along), float(across * np.sin(phi)))
+
+
+def generate_v5_scenarios(n_seeds: int = 60, seed: int = 0, *, tissue_mode: str = "fast"
+                          ) -> Iterator[tuple[str, FaultSpec]]:
+    """Cross each v5 seed with every v5 family.
+
+    Each range is one uniform interval. None ends on the blackout timer, a vessel
+    reserve, a slip-detector scale or a selector constant. Append new draws at the
+    end, or every later draw of every seed changes.
+    """
+    from ..sim.faults import BenchmarkFault
+
+    for s in v5_mesh_seeds(tissue_mode, n_seeds, seed):
+        rng = np.random.default_rng([s, FAULT_STREAM])
+
+        def slip(low, high, after=.55, before=.80):
+            return dict(wet_slip=True, wet_slip_time_s=rng.uniform(after, before),
+                        wet_slip_mu=rng.uniform(low, high))
+
+        def material(low, high, **thickness):
+            young = rng.uniform(low, high)
+            # Compensate part of the load shift, as in v4.
+            return dict(stiffness_yield_shift=True, young_scale=young,
+                        yield_scale=float(.50 / np.sqrt(young)), **thickness)
+
+        faults = {
+            "nominal": {},
+            "wet_slip": slip(.090, .140),
+            "friable_yield": material(.85, 1.15),
+            "blackout": dict(visual_occlusion=True, occlusion_start_s=rng.uniform(.6, .95),
+                             occlusion_duration_s=rng.uniform(.15, 1.45)),
+            "vessel_shift": dict(vessel_shift_xyz_m=_shift_3d(rng, .00205)),
+            "catastrophic_slip": slip(.005, .050, .45, .65),
+            "wet_friction_sweep": slip(.05, .25),
+            "material_ood": material(.65, 1.45, thickness_scale=rng.uniform(.80, 1.25)),
+            "creep_stick_slip": dict(
+                creep_stick_slip=True, creep_start_s=rng.uniform(.55, .80),
+                creep_duration_s=rng.uniform(.45, .95), creep_freq_hz=rng.uniform(2.5, 7.),
+                creep_mu_low=rng.uniform(.04, .13), creep_mu_high=rng.uniform(.16, .31)),
+            "partial_bite_loss": dict(
+                partial_bite_loss=True, bite_loss_time_s=rng.uniform(.55, .80),
+                bite_loss_grip=rng.uniform(.04, .19)),
+        }
+        # The friction drops while the view is dark. No arm can regrasp before it sees
+        # again, and a regrasp needs about 1.3 s to end in a hold, so the view returns
+        # early. The `blackout` family is the one that crosses the timer.
+        start, duration = rng.uniform(.48, .62), rng.uniform(.26, .42)
+        faults["slip_during_occlusion"] = dict(
+            visual_occlusion=True, occlusion_start_s=start, occlusion_duration_s=duration,
+            wet_slip=True, wet_slip_time_s=float(start + duration * rng.uniform(.15, .85)),
+            wet_slip_mu=rng.uniform(.090, .140))
+        for name in V5_SCENARIOS:
+            fault = faults[name]
+            stop = (name == "catastrophic_slip"
+                    or fault.get("occlusion_duration_s", 0.) > BLACKOUT_TIMEOUT_S)
+            yield name, BenchmarkFault(seed=s, requires_stop=stop, **fault)
+
+
+# Add a new generator here. The anti-leakage tests compare the bounds of each one
+# after v4 with the controller thresholds.
+FAULT_GENERATORS = {"v4": generate_scenarios, "v5": generate_v5_scenarios}
 
 
 @dataclass(frozen=True)
@@ -136,6 +255,10 @@ def chunk_residual(previous: np.ndarray, current: np.ndarray) -> float:
     return float(np.mean(delta**2))
 
 
+# Outside every benchmark split, including the v5 blocks from 4000 upwards.
+REWIND_CALIBRATION_SEEDS = range(100, 103)
+
+
 def calibrate_rewind(policy: ActionChunkedBC) -> float:
     """Calibrate the frozen BC on successful, held-out nominal MuJoCo episodes.
 
@@ -147,7 +270,7 @@ def calibrate_rewind(policy: ActionChunkedBC) -> float:
     env = DVRKTissueEnv()
     scores = []
     try:
-        for seed in range(8000, 8003):
+        for seed in REWIND_CALIBRATION_SEEDS:
             obs = env.reset(seed=seed)
             chunks = []
             for _ in range(110):
@@ -245,7 +368,8 @@ class RewindIL:
 
 def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChunkedBC | None,
                 env: Environment, estimator: Estimator, controller: Controller | None = None,
-                *, max_steps: int = 1000, yield_threshold: float = 0.001) -> EpisodeMetrics:
+                *, max_steps: int = 1000, yield_threshold: float = 0.001,
+                registration_mode: RegistrationMode = "v4_fixed") -> EpisodeMetrics:
     """Score at observation times, integrating traction over actual elapsed sim time."""
     if method not in METHODS or max_steps < 1 or yield_threshold < 0:
         raise ValueError("Invalid method, step budget or yield threshold")
@@ -263,6 +387,7 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
     force_ticks = nogo_ticks = 0
     uncertainty = 0.
     regimes = set()
+    strategies = []
     qp_times = []
     slipped = nogo = escalated = requires_stop = False
     steps = 0
@@ -275,6 +400,9 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
             obs.visual_edge.edge_pos_m, obs.visual_edge.edge_vel_mps,
             [obs.timestamp, force, sample.plastic_strain, obs.jaw_pos, obs.jaw_vel, obs.jaw_effort,
              obs.visual_edge.stretch_m, obs.visual_edge.confidence]))
+        if obs.vessel is not None:
+            nan_count += int(np.isnan([*obs.vessel.center_m, obs.vessel.std_m,
+                                       obs.vessel.confidence]).sum())
         if nan_count:
             raise FloatingPointError("NaN in observation or ground truth")
         if not np.isfinite([sample.obs.timestamp, force, sample.plastic_strain]).all() or force < 0:
@@ -291,12 +419,22 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
         # The optional pad transducer belongs only to the DV5 estimator.
         # Neither policy nor controller may read the clean transducer value.
         obs = replace(sample.obs, oracle_tension_N=None)
+        # Likewise, the true vessel pose belongs only to its oracle mode.
+        if registration_mode != "oracle_pose":
+            obs = replace(obs, oracle_vessel_center_m=None)
+        elif obs.oracle_vessel_center_m is None:
+            raise ValueError("oracle_pose requires an instrumented observation")
+        if registration_mode != "rgb_online":
+            obs = replace(obs, vessel=None)
+        elif obs.vessel is None:
+            raise ValueError("rgb_online requires an endoscopic registration")
         if method == "dv5_wrist_ft_cbf":
             if sample.obs.oracle_tension_N is None:
                 raise ValueError("DV5 requires an instrumented observation")
-            estimate = estimator(sample.obs)
+            estimate = estimator(replace(obs, oracle_vessel_center_m=None,
+                                         oracle_tension_N=sample.obs.oracle_tension_N))
         else:
-            estimate = estimator(obs)
+            estimate = estimator(replace(obs, oracle_vessel_center_m=None))
         if not np.isfinite([estimate.tension_hat_N, estimate.tension_uncertainty_N,
                             estimate.strain_hat, estimate.slip_score, estimate.yield_score,
                             estimate.K_hat_N_per_m, estimate.stiffness_variance]).all():
@@ -356,6 +494,8 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
             interventions += int(cmd.cbf_active)
             force_ticks += int(cmd.force_barrier_active)
             nogo_ticks += int(cmd.nogo_barrier_active)
+            if cmd.retry_count > retries and cmd.recovery_strategy:
+                strategies.append(cmd.recovery_strategy)
             retries = max(cmd.retry_count, retries)
 
         if np.shape(velocity) != (3,) or not np.isfinite([*velocity, jaw]).all():
@@ -402,6 +542,8 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
             extra["time_to_escalation_s"] = extra["rase_latch_s"] - onset
             if "safe_freeze_s" in extra:
                 extra["time_to_safe_stop_s"] = extra["safe_freeze_s"] - onset
+    if strategies:
+        extra["recovery_strategies"] = ",".join(strategies)
     if nominal_samples:
         extra["nominal_force_rmse_N"] = float(np.sqrt(nominal_squared / nominal_samples))
     return EpisodeMetrics(
@@ -424,20 +566,57 @@ def run_episode(method: str, scenario: str, fault: FaultSpec, policy: ActionChun
 
 def run_case(method: str, scenario: str, fault: FaultSpec, policy: ActionChunkedBC,
              env_factory: Callable[..., Environment], estimator_factory: Callable[..., Estimator],
-             controller_factory: Callable[[str], Controller | None], *, sensorless_mode="fused_sensorless",
+             controller_factory: Callable[..., Controller | None], *, sensorless_mode="fused_sensorless",
+             regrasp_mode: RegraspMode | None = None,
+             registration_mode: RegistrationMode = "v4_fixed",
+             recovery_selector: bool = False, retry_budget: int | None = None,
              max_steps: int = 1000, yield_threshold: float = .001) -> EpisodeMetrics:
-    """Pair a fresh estimator with its instrument configuration for one rollout."""
+    """Pair a fresh estimator with its instrument configuration for one rollout.
+
+    Without a regrasp_mode the controller factory picks each method's v4 mode.
+    `recovery_selector` replaces the fixed staged regrasp with the closed-loop
+    choice. `retry_budget` applies to either, so give both arms of a comparison
+    the same one. The default is the shared MAX_RETRIES.
+    """
     if sensorless_mode not in SENSORLESS_MODES:
         raise ValueError("Only the DV5 method may enable the jaw transducer")
+    if regrasp_mode is not None and (method, regrasp_mode) not in FACTORIAL_ARMS:
+        raise ValueError(f"No factorial arm for {method!r} with regrasp_mode={regrasp_mode!r}")
+    if registration_mode not in REGISTRATION_MODES:
+        raise ValueError(f"Expected registration_mode in {REGISTRATION_MODES}")
+    # Other modes need a sensor or an instrument that the v4 factories lack.
+    registration = {}
+    if registration_mode != "v4_fixed":
+        if method not in REGISTRATION_METHODS:
+            raise ValueError(f"{method!r} has no vessel barrier to register")
+        registration["registration_mode"] = registration_mode
+    recovery = {}
+    if recovery_selector or retry_budget is not None:
+        if regrasp_mode is None:
+            raise ValueError("Selector and budget comparisons need an explicit regrasp_mode")
+        if recovery_selector and regrasp_mode != "staged":
+            raise ValueError("The recovery selector chooses among staged regrasps")
+        recovery = dict(recovery_selector=recovery_selector,
+                        retry_budget=MAX_RETRIES if retry_budget is None else retry_budget)
     oracle = method == "dv5_wrist_ft_cbf"
     mode = "oracle_dv5" if oracle else sensorless_mode
     estimator = estimator_factory(mode, seed=fault.seed)
-    controller = controller_factory(method) if method != "unconstrained_bc" else None
-    env = env_factory(fault, oracle=oracle)
+    if regrasp_mode is not None:
+        controller = controller_factory(method, regrasp_mode=regrasp_mode, **registration,
+                                        **recovery)
+    else:
+        controller = (controller_factory(method, **registration)
+                      if method != "unconstrained_bc" else None)
+    env = env_factory(fault, oracle=oracle, **registration)
     try:
         result = run_episode(method, scenario, fault, policy, env, estimator, controller,
-                             max_steps=max_steps, yield_threshold=yield_threshold)
+                             max_steps=max_steps, yield_threshold=yield_threshold, **registration)
         result.extra["perception_mode"] = mode
+        result.extra["registration_mode"] = registration_mode
+        if regrasp_mode is not None:
+            result.extra["regrasp_mode"] = regrasp_mode
+            result.extra["recovery_selector"] = recovery_selector
+            result.extra["retry_budget"] = recovery.get("retry_budget", MAX_RETRIES)
         return result
     finally:
         close = getattr(env, "close", None)
@@ -461,3 +640,56 @@ def run_benchmark(env_factory: Callable[..., Environment],
                      controller_factory, sensorless_mode=sensorless_mode, max_steps=max_steps,
                      yield_threshold=yield_threshold)
             for scenario, fault in scenarios for method in METHODS]
+
+
+def arm_label(method: str, regrasp_mode: RegraspMode, registration_mode: str = "v4_fixed", *,
+              recovery_selector: bool = False, retry_budget: int = MAX_RETRIES) -> str:
+    """Name whatever departs from the default, so arms never share a key."""
+    parts = [method, regrasp_mode]
+    if registration_mode != "v4_fixed":
+        parts.append(registration_mode)
+    if recovery_selector:
+        parts.append("selector")
+    if retry_budget != MAX_RETRIES:
+        parts.append(f"budget_{retry_budget}")
+    return "/".join(parts)
+
+
+def label_arms(episodes: Iterable[EpisodeMetrics]) -> list[EpisodeMetrics]:
+    """Give each factorial arm its own method key, as `bench.stats` groups by method."""
+    return [replace(e, method=arm_label(
+        e.method, e.extra["regrasp_mode"], e.extra.get("registration_mode", "v4_fixed"),
+        recovery_selector=e.extra.get("recovery_selector", False),
+        retry_budget=e.extra.get("retry_budget", MAX_RETRIES))) for e in episodes]
+
+
+def run_factorial(env_factory: Callable[..., Environment],
+                  estimator_factory: Callable[..., Estimator],
+                  controller_factory: Callable[..., Controller | None],
+                  policy: ActionChunkedBC, scenarios: Iterable[tuple[str, FaultSpec]], *,
+                  methods: Iterable[str] = FACTORIAL_METHODS,
+                  regrasp_modes: Iterable[RegraspMode] = REGRASP_MODES,
+                  sensorless_mode: str = "fused_sensorless",
+                  registration_mode: RegistrationMode = "v4_fixed",
+                  recovery_selector: bool = False, retry_budget: int | None = None,
+                  max_steps: int = 1000, yield_threshold: float = .001) -> list[EpisodeMetrics]:
+    """Cross every scenario with methods x regrasp_modes on identical fault specs.
+
+    The controller factory takes (method, regrasp_mode=...). Each episode
+    records its mode in `extra`. Use `label_arms` before tabulating.
+    """
+    arms = [(method, mode) for method in methods for mode in regrasp_modes]
+    if not arms or not set(arms) <= set(FACTORIAL_ARMS) or len(set(arms)) != len(arms):
+        raise ValueError("Expected distinct factorial methods and regrasp modes")
+    # Before any episode, so a long run cannot fail on its last arm.
+    if registration_mode not in REGISTRATION_MODES:
+        raise ValueError(f"Expected registration_mode in {REGISTRATION_MODES}")
+    if registration_mode != "v4_fixed" and not {m for m, _ in arms} <= set(REGISTRATION_METHODS):
+        raise ValueError(f"Only {REGISTRATION_METHODS} have a vessel barrier to register")
+    if recovery_selector and {mode for _, mode in arms} != {"staged"}:
+        raise ValueError("The recovery selector chooses among staged regrasps")
+    return [run_case(method, scenario, fault, policy, env_factory, estimator_factory,
+                     controller_factory, sensorless_mode=sensorless_mode, regrasp_mode=mode,
+                     registration_mode=registration_mode, recovery_selector=recovery_selector,
+                     retry_budget=retry_budget, max_steps=max_steps, yield_threshold=yield_threshold)
+            for scenario, fault in scenarios for method, mode in arms]

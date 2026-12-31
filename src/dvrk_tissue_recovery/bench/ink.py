@@ -65,6 +65,9 @@ class Sheet:
     def mono(self, x, y, value, size=16, color=MUTED, **kwargs):
         self.text(x, y, value, size, color, role="mono", **kwargs)
 
+    def mono_width(self, value, size=16, *, bold=False):
+        return _font("mono", 2*size, bold).getlength(value) / 2
+
     def line(self, points, color=INK, width=1.5):
         self.draw.line([(round(x*2), round(y*2)) for x, y in points],
                        color, round(width*2), joint="curve")

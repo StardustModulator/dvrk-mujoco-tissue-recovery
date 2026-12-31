@@ -9,34 +9,52 @@ from functools import partial
 import numpy as np
 
 from ..contracts import FaultSpec, RecoveryAction, RegimeEstimate
+from ..control.recovery import BLACKOUT_TIMEOUT_S, MAX_RETRIES
+from .calibration import load_calibration
 from .demo import Telemetry, render_split_screen_video, tissue_perimeter
-from .harness import SEEDS_PER_MESH, Sample, generate_scenarios, mesh_seeds, run_benchmark, run_episode
+from .harness import (
+    FACTORIAL_METHODS, REGISTRATION_METHODS, REGRASP_MODES, Sample, belongs_to_mesh,
+    generate_scenarios, run_benchmark, run_episode, run_factorial,
+)
 from .policy import ActionChunkedBC, scripted_demos
 
 
 DURATION_S = 2.6
 CONTROL_HZ = 100
+# Pre-registered (plant_model, observer_mode) pairs. The first is an inverse crime,
+# kept to reproduce v4. The second is the primary v5 condition. The third leaves
+# the v4 constants deliberately wrong. observer_mode="mismatched" is a further
+# ablation that breaks the calibrated model instead.
+PLANT_CONDITIONS = {
+    "matched": ("matched", "legacy"),
+    "mismatched": ("mismatched", "calibrated"),
+    "mismatched_uncalibrated": ("mismatched", "legacy"),
+}
 
 
 class TissueEnvironment:
     """Expose the 100 Hz observation stream and separately score 2 kHz dynamics."""
 
     def __init__(self, fault: FaultSpec, duration_s: float = DURATION_S, tissue_mode: str = "fast",
-                 *, oracle: bool = False):
+                 *, oracle: bool = False, plant_model: str = "matched",
+                 registration_mode: str = "v4_fixed"):
         from ..sim import DVRKTissueEnv
         from ..sim.faults import BenchmarkFault
 
         if isinstance(fault, BenchmarkFault):
-            if fault.seed not in mesh_seeds(tissue_mode, SEEDS_PER_MESH):
+            if not belongs_to_mesh(tissue_mode, fault.seed):
                 raise ValueError("Benchmark fault seed does not belong to this mesh")
             self.requires_stop = fault.requires_stop
         else:
             # Ad hoc experiments use the same protocol thresholds.
             self.requires_stop = (
-                (fault.visual_occlusion and fault.occlusion_duration_s > .70)
+                (fault.visual_occlusion and fault.occlusion_duration_s > BLACKOUT_TIMEOUT_S)
                 or (fault.wet_slip and fault.wet_slip_mu <= .05))
 
-        self.env = DVRKTissueEnv(tissue_mode, fault_spec=fault, control_dt=1 / CONTROL_HZ, oracle=oracle)
+        self.env = DVRKTissueEnv(tissue_mode, fault_spec=fault, control_dt=1 / CONTROL_HZ, oracle=oracle,
+                                 plant_model=plant_model,
+                                 track_vessel=registration_mode == "rgb_online",
+                                 vessel_oracle=registration_mode == "oracle_pose")
         self.fault = fault
         self.duration_s = duration_s
 
@@ -66,29 +84,55 @@ class TissueEnvironment:
         self.env.close()
 
 
-def estimator_factory(mode="fused_sensorless", *, seed=0):
+def estimator_factory(mode="fused_sensorless", *, seed=0, observer_mode="legacy", friction=None):
+    """Without a friction model the v5 observer modes use the frozen calibration."""
+    from ..perception.observer import GeneralizedMomentumObserver
     from ..perception.strip import StripEstimator
 
-    return StripEstimator(mode=mode, seed=seed).update
+    if observer_mode != "legacy" and friction is None:
+        friction = load_calibration()
+    observer = GeneralizedMomentumObserver(observer_mode=observer_mode, friction=friction)
+    return StripEstimator(mode=mode, seed=seed, observer=observer).update
 
 
-def controller_factory(method):
+# What each factorial method used in v4. The backoff had its own direct regrasp.
+V4_REGRASP_MODES = {
+    "sensorless_cbf_recovery": "staged", "bc_cbf_recovery": "staged", "dv5_wrist_ft_cbf": "staged",
+    "qp_supervisor_direct": "direct", "simple_backoff_stop": "direct",
+}
+
+
+def controller_factory(method, *, regrasp_mode=None, registration_mode="v4_fixed",
+                       recovery_selector=False, retry_budget=MAX_RETRIES):
+    """Build one controller. All five factorial methods accept either regrasp mode.
+
+    They share the budget, timers and stop at any mode, including the v4 default,
+    so qp_supervisor_direct and simple_backoff_stop no longer reproduce v4 exactly.
+    """
     from ..control.strip import RawBCFilter, ReactiveAdmittance, SimpleBackoffStop, StripController
 
+    if registration_mode != "v4_fixed" and method not in REGISTRATION_METHODS:
+        raise ValueError(f"{method!r} has no vessel barrier to register")
+    if method in V4_REGRASP_MODES:
+        mode = V4_REGRASP_MODES[method] if regrasp_mode is None else regrasp_mode
+        if method == "simple_backoff_stop":
+            return SimpleBackoffStop(mode, recovery_selector=recovery_selector,
+                                     retry_budget=retry_budget)
+        return StripController(recovery=True, regrasp_mode=mode,
+                               registration_mode=registration_mode,
+                               recovery_selector=recovery_selector, retry_budget=retry_budget)
+    if recovery_selector or retry_budget != MAX_RETRIES:
+        raise ValueError(f"{method!r} does not use the shared recovery machinery")
+    if regrasp_mode is not None:
+        raise ValueError(f"{method!r} does not take a regrasp mode")
     if method == "unconstrained_bc":
         return None
     if method == "raw_bc_cbf":
         return RawBCFilter()
     if method == "reactive_admittance":
         return ReactiveAdmittance()
-    if method == "simple_backoff_stop":
-        return SimpleBackoffStop()
     if method == "cbf_no_recovery":
         return StripController(recovery=False)
-    if method == "strip_rules_only":
-        return StripController(recovery=True, staged_regrasp=False)
-    if method in ("bc_cbf_recovery", "sensorless_cbf_recovery", "dv5_wrist_ft_cbf"):
-        return StripController(recovery=True)
     raise ValueError(f"Unknown controller method {method!r}")
 
 
@@ -101,6 +145,36 @@ def run_integrated(n_seeds=100, seed=0, *, policy=None, duration_s=DURATION_S, t
     cases = generate_scenarios(n_seeds, seed, tissue_mode=tissue_mode)
     return run_benchmark(factory, estimator_factory, controller_factory, policy, scenarios=cases,
                          sensorless_mode=sensorless_mode)
+
+
+def run_integrated_factorial(n_seeds=1, seed=0, *, policy=None, methods=FACTORIAL_METHODS,
+                             regrasp_modes=REGRASP_MODES, scenarios=None, duration_s=DURATION_S,
+                             tissue_mode="fast", sensorless_mode="fused_sensorless",
+                             plant_model="mismatched", observer_mode="calibrated", friction=None,
+                             registration_mode="v4_fixed", recovery_selector=False,
+                             retry_budget=None):
+    """Cross each seed and scenario with methods x regrasp_modes on the simulated plant.
+
+    The defaults are the primary v5 condition. See PLANT_CONDITIONS for the
+    others. `scenarios` optionally keeps only the named strata.
+    """
+    if observer_mode != "legacy" and friction is None:
+        # Raises for a plant that the frozen calibration does not describe.
+        friction = load_calibration(plant_model)
+    if policy is None:
+        policy = ActionChunkedBC().fit(scripted_demos())
+    factory = partial(TissueEnvironment, duration_s=duration_s, tissue_mode=tissue_mode,
+                      plant_model=plant_model)
+    estimators = partial(estimator_factory, observer_mode=observer_mode, friction=friction)
+    cases = [case for case in generate_scenarios(n_seeds, seed, tissue_mode=tissue_mode)
+             if scenarios is None or case[0] in scenarios]
+    rows = run_factorial(factory, estimators, controller_factory, policy, cases,
+                         methods=methods, regrasp_modes=regrasp_modes,
+                         sensorless_mode=sensorless_mode, registration_mode=registration_mode,
+                         recovery_selector=recovery_selector, retry_budget=retry_budget)
+    for row in rows:
+        row.extra.update(plant_model=plant_model, observer_mode=observer_mode)
+    return rows
 
 
 def _outline(env, vertices, rgb):

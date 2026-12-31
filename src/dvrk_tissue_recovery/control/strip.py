@@ -1,15 +1,18 @@
 """Observation-only task references for the anchored flap."""
 from __future__ import annotations
 
-from math import exp, sin
+from dataclasses import replace
+from math import exp
 
 import numpy as np
 
 from ..contracts import CBFCommand, RecoveryAction, RegimeEstimate, SafetyTier
-from .cbf_qp import CapsuleFixture, RobustISSfCBFQP
+from .cbf_qp import RobustISSfCBFQP
+from .recovery import HOLD_M, MAX_RETRIES, MountTracker, RecoveryMachinery, RegraspMode
+from .registration import (
+    NOMINAL_RESERVE_M, RegistrationMode, VesselRegistration, vessel_fixture,
+)
 from .safety_fsm import SafetySupervisor
-
-BLACKOUT_TIMEOUT_S = .70
 
 
 def _strip_qp():
@@ -17,8 +20,7 @@ def _strip_qp():
     return RobustISSfCBFQP(
         F_max=3.5, K_eff=155., eps_max=.35, strain_reserve_m=.0002,
         alpha_force=3., issf_gain=2e-6,
-        fixtures=[CapsuleFixture([-.0036, -.021, .1124], [-.0036, .021, .1124], .0043)],
-        nogo_reserve_m=0.00050, fixture_dt_s=.01, registration_m=(0., 0., 0.))
+        fixtures=[vessel_fixture()], nogo_reserve_m=NOMINAL_RESERVE_M, fixture_dt_s=.01, registration_m=(0., 0., 0.))
 
 
 class RawBCFilter:
@@ -32,11 +34,22 @@ class RawBCFilter:
 
 
 class ReactiveAdmittance:
-    """Force-threshold backoff and a single timed regrasp without a QP."""
+    """Force-threshold backoff and a single timed regrasp without a QP.
+
+    This v4 baseline keeps its own regrasp. It is not one of the five methods
+    crossed with `regrasp_mode`.
+    """
+
+    V_MAX = .035
 
     def __init__(self):
         self.home_z = None
         self.regrasp_start = None
+
+    @staticmethod
+    def backoff(est):
+        """Upward speed proportional to the load above the soft threshold."""
+        return .01 * (est.tension_hat_N - 1.4)
 
     def __call__(self, obs, est, action):
         x, y, z = obs.ee_pose[:3, 3]
@@ -63,10 +76,10 @@ class ReactiveAdmittance:
             vz = max(action[2], 20. * (extension - target))
             if est.tension_hat_N > 1.4:
                 phase = RecoveryAction.COMPLIANT_UNLOAD
-                vz = max(vz, .01 * (est.tension_hat_N - 1.4))
+                vz = max(vz, self.backoff(est))
             if retry:
                 jaw = .038
-        velocity = np.clip([30. * (lateral - x), -24. * y, vz], -.035, .035)
+        velocity = np.clip([30. * (lateral - x), -24. * y, vz], -self.V_MAX, self.V_MAX)
         return CBFCommand(
             ee_vel_cmd=velocity, jaw_pos_cmd=jaw, cbf_active=False, slack_used=0.,
             qp_status="no_qp", solve_time_ms=0., h_force=0., h_strain=0., h_nogo=0.,
@@ -75,83 +88,122 @@ class ReactiveAdmittance:
 
 
 class SimpleBackoffStop(ReactiveAdmittance):
-    """One timed retry, with the same blackout timer and latched release."""
+    """The same force backoff on the shared regrasp, blackout timer and stop.
 
-    def __init__(self):
+    The QP runs only for the common protective unload after latching. Before a
+    slip this is exactly `ReactiveAdmittance`. Afterwards the shared machinery
+    supplies the axial and jaw commands, and the force threshold can still
+    reverse the hold.
+    """
+
+    def __init__(self, regrasp_mode: RegraspMode = "direct", *, recovery_selector: bool = False,
+                 retry_budget: int = MAX_RETRIES):
         super().__init__()
-        self.supervisor = SafetySupervisor(_strip_qp(), occlusion_timeout_s=BLACKOUT_TIMEOUT_S)
+        self.mount = MountTracker()
+        self.supervisor = RecoveryMachinery.for_mode(
+            _strip_qp(), regrasp_mode, recovery_selector=recovery_selector, retry_budget=retry_budget)
 
     def operator_reset(self):
         self.supervisor.operator_reset()
-        self.home_z = self.regrasp_start = None
+        self.mount.reset()
+        self.home_z = None
 
-    def __call__(self, obs, est, action):
-        command = super().__call__(obs, est, action)
-        return self.supervisor.guard_backoff(obs, est, command)
+    def __call__(self, obs, est, action, *, unrecoverable_fault=False):
+        shared = self.supervisor
+        mount = (0., self.mount.update(obs)[1], 0.)
+        # The parent runs its own timed regrasp. Hide the slip from it.
+        tracking = (replace(est, regime=RegimeEstimate.ELASTIC)
+                    if est.regime is RegimeEstimate.SLIP else est)
+        command = super().__call__(obs, tracking, action)
+        velocity, jaw = command.ee_vel_cmd, command.jaw_pos_cmd
+        if shared.site_offset_m:
+            # The parent aligns with the middle of the edge.
+            velocity[1] = np.clip(-24. * (obs.ee_pose[1, 3] - shared.site_offset_m),
+                                  -self.V_MAX, self.V_MAX)
+        phase = command.recovery_action
+        held = shared.hold(obs, est)
+        if held is not None:
+            velocity[2], jaw = held
+            if phase is RecoveryAction.COMPLIANT_UNLOAD:
+                velocity[2] = max(velocity[2], self.backoff(est))
+        k = shared.qp.stiffness(est, None)
+        valid = shared.accept(obs, est, velocity, jaw, k, mount)
+        if (shared.auto_resume_locked or unrecoverable_fault or not valid
+                or shared.blackout_expired(obs.timestamp, shared.blind(obs, est))):
+            return shared.stop(obs, est, k, mount, invalid=not valid)
+        decision = shared.decide(obs, est)
+        if decision is RecoveryAction.RASE_STOP_RELEASE:
+            return shared.stop(obs, est, k, mount)
+        if decision is RecoveryAction.REGRASP:
+            # Keep the parent's detour. It fades out above the vessel, where the
+            # staged mode waits, and is this method's only vessel limit.
+            velocity, jaw = shared.regrasp_motion(obs, velocity)
+            velocity = np.clip(velocity, -self.V_MAX, self.V_MAX)
+            phase = decision
+        shared.last_jaw = jaw
+        return replace(command, ee_vel_cmd=velocity, jaw_pos_cmd=jaw, recovery_action=phase,
+                       safety_tier=shared.safety_tier, retry_count=shared.retry_count,
+                       recovery_strategy=shared.strategy)
 
 
 class StripController:
-    """Express velocity barriers in world coordinates despite a moving pivot."""
+    """Express velocity barriers in world coordinates despite a moving pivot.
 
-    # The 0.4 mm reserve over the hold goal covers servo and grasp motion.
-    HOLD_M = .0054
+    `qp_supervisor_direct` and `sensorless_cbf_recovery` are both this class
+    with the same estimator and scripted reference. In v4 they differed only in
+    the regrasp and the retry budget. With a matched `regrasp_mode` nothing is
+    left: they are one controller under two names, and their episodes must be
+    identical. Use the duplicate as a determinism check, never as a second
+    piece of evidence.
 
-    def __init__(self, recovery: bool, *, staged_regrasp: bool = True):
+    `registration_mode` sets the pose and the reserve of the vessel barrier.
+    `recovery_selector` lets the outcome of each bite choose the next one, in
+    place of the same staged regrasp every time.
+    """
+
+    HOLD_M = HOLD_M
+
+    def __init__(self, recovery: bool, *, regrasp_mode: RegraspMode | None = None,
+                 staged_regrasp: bool | None = None,
+                 registration_mode: RegistrationMode = "v4_fixed",
+                 recovery_selector: bool = False, retry_budget: int = MAX_RETRIES):
+        if staged_regrasp is not None:
+            # v4 spelling of the same choice.
+            if regrasp_mode is not None:
+                raise ValueError("Pass regrasp_mode or staged_regrasp, not both")
+            regrasp_mode = "staged" if staged_regrasp else "direct"
         self.qp = _strip_qp()
-        self.staged_regrasp = staged_regrasp
-        self.supervisor = None
-        if recovery:
-            # Match the single attempt of the backoff controller. Repeated
-            # loss of the new bite calls for release, not another pull.
-            self.supervisor = SafetySupervisor(
-                self.qp, max_retries=1 if staged_regrasp else 2,
-                recovery_time_s=.64 if staged_regrasp else .54, saturation_timeout_s=.20,
-                occlusion_timeout_s=BLACKOUT_TIMEOUT_S,
-                regrasp_depth_m=.002 if staged_regrasp else .0014,
-                approach_clearance_m=.0055 if staged_regrasp else 0.)
+        self.registration = VesselRegistration(self.qp, registration_mode)
+        self.mount = MountTracker()
+        if recovery_selector and not recovery:
+            raise ValueError("The recovery selector needs a recovery supervisor")
+        self.supervisor = (SafetySupervisor.for_mode(
+            self.qp, regrasp_mode or "staged", recovery_selector=recovery_selector,
+            retry_budget=retry_budget) if recovery else None)
         self.operator_reset()
 
     def operator_reset(self):
         if self.supervisor is not None:
             self.supervisor.operator_reset()
-        self.previous = None
-        self.retried = False
-        self.bite_z = None
+        self.registration.reset()
+        self.mount.reset()
+        self.home_z = None
         self.bowing = False
         self.yielded = False
 
     def __call__(self, obs, est, action, *, unrecoverable_fault=False):
-        # Infer lateral base motion from world FK and the Classic shaft
-        # length up to the wrist. No injected amplitude or phase is known.
-        y = obs.ee_pose[1, 3]
-        pivot = y - (obs.joint_pos[2] - .0156) * sin(obs.joint_pos[1])
-        if self.previous is None:
-            self.center_y = obs.visual_edge.edge_pos_m[1]
+        self.registration.update(obs)
+        offset, speed = self.mount.update(obs)
+        if self.home_z is None:
             self.home_z = obs.ee_pose[2, 3]
-            speed = 0.
-        else:
-            previous, t = self.previous
-            dt = obs.timestamp - t
-            speed = (pivot - previous) / dt if dt > 0. else 0.
         u = np.array(action[:3], dtype=float)
         # Recenter after clearing the vessel and on the return approach.
         u[0] = -16. * obs.ee_pose[0, 3]
-        u[1] = -22. * (y - self.center_y)
-        if abs(y - self.center_y) < .00002 and abs(speed) < .0001:
-            u[1] = speed = 0.
+        u[1] = -22. * (offset if self.supervisor is None else offset - self.supervisor.site_offset_m)
         jaw = action[3]
-        if self.retried and self.staged_regrasp:
-            # Re-zero on leaving the regrasp state. A gentle encoder servo
-            # avoids chasing pixel jumps under a marginal pinch. The slip
-            # detector and safety barriers still see the moving RGB edge.
-            if self.bite_z is None:
-                self.bite_z = obs.ee_pose[2, 3]
-            extension = self.bite_z - obs.ee_pose[2, 3]
-            u[2] = np.clip(20. * (extension - self.HOLD_M), -.012, .01)
-            jaw = .038
-        elif self.retried:
-            u[2] = np.clip(24. * (est.strain_hat * self.qp.rest_length_m - self.HOLD_M), -.018, .01)
-            jaw = .038
+        held = None if self.supervisor is None else self.supervisor.hold(obs, est)
+        if held is not None:
+            u[2], jaw = held
         elif est.contact_detected:
             # Taper the pull before the hard limits. On stiff tissue aim for
             # just over the 5 mm task extension. Use encoder displacement from
@@ -189,8 +241,4 @@ class StripController:
         else:
             cmd = self.supervisor.step(obs, est, u, jaw, v_mount=mount,
                                        unrecoverable_fault=unrecoverable_fault)
-        self.previous = pivot, obs.timestamp
-        if cmd.recovery_action == RecoveryAction.REGRASP:
-            self.retried = True
-            self.bite_z = None
         return cmd

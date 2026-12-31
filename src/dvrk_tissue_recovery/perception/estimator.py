@@ -7,7 +7,7 @@ from dataclasses import replace
 from math import dist, hypot, isfinite, sqrt
 
 from ..contracts import CRTKObservation, EstimatorOutput, RegimeEstimate
-from .observer import CURRENT_STD_N, TRANSMISSION_UNCERTAINTY_N, GeneralizedMomentumObserver
+from .observer import GeneralizedMomentumObserver
 
 
 def _visibility(obs: CRTKObservation) -> float:
@@ -428,7 +428,7 @@ class SensorlessMultimodalEstimator:
             weight = 1.
         else:
             if first:
-                motor_width = 2.5 * CURRENT_STD_N  # a single, unfiltered current sample
+                motor_width = 2.5 * self.observer.current_std_N  # a single, unfiltered current sample
                 rgb_width = max(.28, rgb_width)
             weight = min(.65, rgb_width**2 / (rgb_width**2 + motor_width**2))
         force = max(0., optical + weight * (signed - optical))
@@ -445,8 +445,8 @@ class SensorlessMultimodalEstimator:
             # offset. Include its covariance with the direct motor reading,
             # whose own mismatch variance is already in motor_width.
             shared = (1 - weight) * x * self.rls.bias_sensitivity_per_m
-            correlated = TRANSMISSION_UNCERTAINTY_N * sqrt(shared * (shared + 2 * weight))
-            width = hypot(width, (1 - weight) * CURRENT_STD_N * motion * unresolved, correlated)
+            correlated = self.observer.transmission_uncertainty_N * sqrt(shared * (shared + 2 * weight))
+            width = hypot(width, (1 - weight) * self.observer.current_std_N * motion * unresolved, correlated)
         return replace(result, tension_hat_N=force, tension_uncertainty_N=width,
                        K_hat_N_per_m=self.rls.K_hat, stiffness_variance=self.rls.P,
                        motor_weight=weight, rgb_weight=1 - weight)

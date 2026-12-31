@@ -71,6 +71,90 @@ def paired_wilcoxon_or_mcnemar(a, b, *, binary=None) -> dict:
                 pvalue=float(result.pvalue) if result else 1.)
 
 
+def newcombe_paired_ci(both: int, a_only: int, b_only: int, neither: int,
+                       alpha: float = .05) -> tuple[float, float, float]:
+    """Difference of paired proportions (A minus B) with its score interval.
+
+    Method 10 of Newcombe, Stat. Med. 17:2635-2650 (1998): Wilson limits of both
+    proportions, combined with the continuity-corrected correlation.
+    """
+    n = both + a_only + b_only + neither
+    k_a, k_b = both + a_only, both + b_only
+    p_a, p_b = k_a / n if n else 0., k_b / n if n else 0.
+    low_a, high_a = wilson_ci(k_a, n, alpha)
+    low_b, high_b = wilson_ci(k_b, n, alpha)
+    cross = both * neither - a_only * b_only
+    if cross > 0:
+        cross = max(cross - n / 2, 0.)
+    margins = k_a * (n - k_a) * k_b * (n - k_b)
+    phi = cross / np.sqrt(margins) if margins else 0.
+
+    def distance(a, b):
+        return np.sqrt(max(0., a**2 - 2 * phi * a * b + b**2))
+
+    difference = p_a - p_b
+    # The proportions carry rounding, the limits of a proportion of 1 do not.
+    return (difference, max(-1., float(difference - distance(p_a - low_a, high_b - p_b))),
+            min(1., float(difference + distance(high_a - p_a, p_b - low_b))))
+
+
+def matched_odds_ratio(a_only: int, b_only: int, alpha: float = .05) -> dict:
+    """Conditional odds ratio of matched pairs with its exact interval.
+
+    Without reverse pairs it is 0 or infinite and has one finite bound. Without
+    any discordant pair it is undefined. JSON has no infinity, so it is a string.
+    """
+    n = index(a_only) + index(b_only)
+    if not n:
+        return dict(estimate=None, lower=None, upper=None)
+    limits = binomtest(a_only, n).proportion_ci(confidence_level=1 - alpha, method="exact")
+
+    def odds(p):
+        return "inf" if p >= 1. else float(p / (1. - p))
+
+    return dict(estimate="inf" if not b_only else a_only / b_only,
+                lower=odds(limits.low), upper=odds(limits.high))
+
+
+def paired_binary(a, b) -> dict:
+    """Everything the pre-registration reports for one paired binary comparison."""
+    test = paired_wilcoxon_or_mcnemar(a, b, binary=True)
+    x, y = np.asarray(a, dtype=bool), np.asarray(b, dtype=bool)
+    counts = int(sum(x & y)), test["a_only"], test["b_only"], int(sum(~x & ~y))
+    _, low, high = newcombe_paired_ci(*counts)
+    return dict(n=test["n"], a=_interval(x, percent=True), b=_interval(y, percent=True),
+                both=counts[0], a_only=counts[1], b_only=counts[2], neither=counts[3],
+                # From the counts, so a limit in whole points is met exactly.
+                risk_difference_pp=100 * (counts[1] - counts[2]) / test["n"],
+                ci_low_pp=100 * low, ci_high_pp=100 * high,
+                odds_ratio=matched_odds_ratio(*counts[1:3]), pvalue=test["pvalue"])
+
+
+def clustered_rate(strata: Iterable[Iterable[tuple[int, int]]], *, n_boot: int = 10_000,
+                   alpha: float = .05, seed: int = 0) -> dict:
+    """Event rate over several episodes per seed, given as (events, episodes) per seed.
+
+    Episodes of one seed share a plant, so seeds are resampled within each stratum.
+    Without any event that says nothing, and the upper limit is the exact one-sided
+    bound on the share of seeds with an event.
+    """
+    groups = [np.asarray(list(g), dtype=float).reshape(-1, 2) for g in strata]
+    groups = [g for g in groups if len(g)]
+    if not groups:
+        return dict(k=0, n=0, seeds=0, pct=None, ci_low_pct=None, ci_high_pct=None, interval=None)
+    k, n = (int(x) for x in sum(g.sum(axis=0) for g in groups))
+    seeds = sum(map(len, groups))
+    if not k:
+        low, high, interval = 0., 1. - (alpha / 2)**(1 / seeds), "exact bound on the share of seeds"
+    else:
+        rng = np.random.default_rng(seed)
+        totals = sum(g[rng.integers(len(g), size=(n_boot, len(g)))].sum(axis=1) for g in groups)
+        low, high = np.quantile(totals[:, 0] / totals[:, 1], [alpha / 2, 1 - alpha / 2])
+        interval = "bootstrap over seeds"
+    return dict(k=k, n=n, seeds=seeds, pct=100 * k / n, ci_low_pct=100 * float(low),
+                ci_high_pct=100 * float(high), interval=interval)
+
+
 def holm_bonferroni(pvalues) -> list[float]:
     """Return step-down adjusted p-values in the original hypothesis order."""
     p = _vector(pvalues)
